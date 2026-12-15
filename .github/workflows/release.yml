@@ -91,3 +91,9 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Verify macOS bundle and run D2 on matching hardware
+        if: runner.os == 'macOS'
+        run: |
+          node scripts/verify-macos-bundle.mjs "${{ matrix.rustTarget }}" \
+            "src-tauri/target/${{ matrix.rustTarget }}/release/bundle/macos/DepDoodle.app"

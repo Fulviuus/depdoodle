@@ -505,6 +505,8 @@ macOS (Apple Silicon and Intel), and Linux.
 Download the installer or package for your platform from the release assets.
 Packaged builds include the D2 engine; no additional layout software is needed.
 
+On macOS, choose `aarch64` for Apple Silicon and `x64` for Intel. The Apple
+Silicon package runs both DepDoodle and its D2 helper natively.
 Starting with 0.4.0, the macOS downloads are signed with an Apple Developer ID.
 See the release notes for notarization status. Local development builds use
 ad-hoc signing by default.
@@ -568,6 +570,17 @@ Create a production Tauri build:
 ```bash
 npm run tauri build
 ```
+
+Verify a macOS bundle before publishing. Pass the matching Rust target and
+app path, for example on Apple Silicon.
+
+```bash
+node scripts/verify-macos-bundle.mjs aarch64-apple-darwin src-tauri/target/release/bundle/macos/DepDoodle.app
+```
+
+For Intel builds use `x86_64-apple-darwin`. The check verifies both binaries
+and only runs the D2 routing test on matching hardware. Running the Intel
+helper through Rosetta can trigger a macOS compatibility warning.
 
 ## Design Principles
 
