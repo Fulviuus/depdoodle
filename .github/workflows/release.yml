@@ -41,7 +41,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "lts/*"
+          # Node 26 shadows jsdom's localStorage with an unavailable global.
+          node-version: "24"
           cache: npm
 
       - name: Set up Go
