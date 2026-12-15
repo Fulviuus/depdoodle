@@ -21,6 +21,18 @@ from the dependency graph.
 [Download the latest release](https://github.com/Fulviuus/depdoodle/releases/latest)
 for Windows, macOS, or Linux.
 
+## New in 0.4.0
+
+- Search across tabs and copy or duplicate selections with their dependencies.
+- Use Save As or open a named local snapshot as an unsaved copy.
+- Explore tokens, model single-use items and see why a puzzle is locked.
+- Check for unreachable puzzles, inspect bottlenecks and try alternative
+  playthroughs to spot narrative problems.
+- Edit larger charts with less repeated analysis and connector routing.
+
+Use 0.4.0 or later when editing projects with consumable tokens. Older releases
+can drop that setting when they save the project.
+
 ## New in 0.3.0
 
 - Keep chapters in separate graph tabs within one project. Drag tabs to reorder
@@ -36,6 +48,29 @@ for Windows, macOS, or Linux.
   overlaps. Checks and playthrough simulation remain local to each tab.
 - Version 1 files still open with their existing geometry. Saving writes format
   version 2, which requires DepDoodle 0.3.0 or later.
+
+## Search, editing and versions
+
+**Search project** finds puzzle titles, memos, IDs and dependency token labels
+across tabs. Select a result to open the corresponding puzzle or connector.
+The active tab's matches appear first.
+
+Select puzzles or a group and use **Copy**, **Paste** or **Duplicate** in the
+inspector. The shortcuts are **Ctrl+C**, **Ctrl+V** and **Ctrl+D** (use **Cmd**
+on macOS). The internal clipboard lasts for the open project. Paste creates new
+IDs, preserves complete groups, translates manual bends and copies dependencies
+within the selection. Narrative references inside the selection are remapped.
+References to other puzzles in the same tab are retained only when pasting in
+that tab. Cross-tab navigation links stay with the originals.
+
+Open the arrow beside **Save** for two options.
+
+- **Save As…** (**Ctrl+Shift+S** or **Cmd+Shift+S**) chooses a new destination
+  for subsequent desktop saves. Browser builds download a project file.
+- **Snapshots…** stores named versions of the entire project on this device.
+  Browse them here or from Welcome. Opening a copy starts an unsaved project.
+  Snapshots use local IndexedDB storage and can be lost when app data is
+  cleared. Keep important versions as separate project files.
 
 ## Screenshots
 
@@ -111,7 +146,9 @@ The longer design memo lives in
   release use the same router; manual connector and label overrides are preserved.
   Routing keeps every node at its saved position. Inspecting checks or switching views does not
   rearrange boxes or recalculate connection routes.
-- **Zoom controls**: zoom in, zoom out, reset, and fit chart to view.
+- **Canvas navigation**: scroll to zoom around the pointer; hold the right mouse
+  button and drag to pan with a grab cursor. Toolbar controls also zoom, reset,
+  and fit the chart to view.
 - **Snap to grid**: optional grid snapping for node placement, resizing, group
   movement, and reference cards. New nodes are sized to match the grid.
 - **Multiple selection**: box-select or modifier-select nodes, then drag or
@@ -204,9 +241,21 @@ position. **Auto Layout** is the only operation that
 rearranges boxes, and it always requires explicit confirmation. Saved manual
 connection and label overrides take precedence over automatic routing.
 
+Generated routes remain automatic after Auto Layout or Reroute connections.
+Moving or resizing a node recalculates them for the new positions; moving a
+section carries its internal hand-edited bends with it. Older files stored
+generated and hand-edited routes in the same field. If an older chart shows long
+detours after moving nodes, use **Reroute connections…** once and confirm to
+replace those legacy routes without moving the nodes. Rerouting affects
+only visible connectors. Auto Layout still acts on the entire tab.
+
 Use **Node** to place puzzle nodes. Use **Connect** to click one node and then
 another, creating a dependency. Use **Select** to move nodes, select groups, drag
 routes, or edit labels.
+
+Scroll up over the canvas to zoom in and down to zoom out, centered on the
+pointer. Hold the right mouse button and drag to pan, including over nodes and
+reference cards. Panning only changes the view; it does not move graph elements.
 
 Selected nodes have four corner handles. Drag a handle to resize the node while
 keeping the opposite corner fixed; connected arrows update as you drag. With a
@@ -230,7 +279,9 @@ The Pacing tab turns the dependency graph into an availability timeline:
 Puzzles with an OR prerequisite use their earliest alternative dependency layer.
 Their safe narrative context contains only ancestors shared by every alternative.
 Cycles remain visible as structural warnings; the critical path is suppressed
-until the cycle is resolved.
+until the cycle is resolved. Unreachable puzzles have their own column
+and are excluded from layer widths. An alternative path can make a puzzle
+reachable even if it belongs to a cycle.
 
 This is deliberately not a calendar Gantt chart. It does not guess real time or
 task duration. It is a puzzle-availability chart: useful for spotting linear
@@ -251,6 +302,38 @@ clears completions that are no longer reachable.
 Simulation follows each puzzle's AND/OR prerequisite rule and is also visible
 in the Pacing tab. It does not change the saved project. Disabling simulation
 restores the normal chart; enabling it again resumes the current playthrough.
+
+### Explore this tab
+
+- **Tokens** groups dependencies by producer, type and label. Filter the list
+  or select a producer or connector to inspect it on the canvas.
+- **Bottlenecks** ranks puzzles by the number of other reachable puzzles that
+  depend on them across all solutions. Select a row, right-click a puzzle, or
+  use **What if skipped?** in the inspector. Red outlines mark newly blocked
+  puzzles and dashed teal outlines mark downstream alternatives. The preview
+  preserves your graph and current playthrough.
+- **Sample playthroughs** runs 100 fresh simulations. Each step picks a random
+  available puzzle. Check the range of run lengths, how often only one choice
+  remains, when rewards become available, and an example incomplete run.
+  A run counts as complete when every puzzle is solved, including optional ones.
+
+Layer widths, structural reachability and bottlenecks consider AND and OR rules
+before spending resources. Simulation and sampling also track resource use.
+Select a blocked puzzle during simulation to see which prerequisites are missing
+and where a needed token was spent. Follow a prerequisite to inspect it.
+
+Enable **Consume on use** on a dependency to spend its token when the target
+puzzle is solved. Outgoing edges with the same producer, type and trimmed
+case-sensitive label share one copy. Unlabeled edges are independent. For an
+OR gate, the simulator prefers a reusable solution, then the first satisfied
+consuming edge in document order. Undoing a completion replays the remaining
+steps and restores any released resources. Checks flag shared tokens that
+could cause a dead end.
+
+For an unguaranteed narrative reference, choose **Show example playthrough**.
+The app tries to reach the puzzle without the assumed event and verifies the
+sequence against the simulation rules. With consumables, the attempted order
+can fail even if another order would succeed.
 
 ## Inspector Behavior
 
@@ -330,8 +413,12 @@ Each dependency edge stores:
 - `to`
 - `label`
 - `tokenType`: `item`, `access`, `fact`, `state`, or `permission`
-- optional `manualRoute`: saved connector waypoints, whether drawn by hand or
-  accepted from an explicitly confirmed routing action
+- optional `consumesToken` (defaults to false). Older versions ignore this field
+  and can drop it when saving.
+- optional `manualRoute`: hand-edited connector waypoints (older files also used
+  this field for generated routes)
+- optional `automaticRoute`: generated `points` and `labelPosition`, kept for
+  consistent reopening and export and recalculated when node geometry changes
 - optional `manualLabelPosition`: saved label position along the connector
 
 ### Group Fields
@@ -349,12 +436,13 @@ node is not in a group, it appears in an **Ungrouped** lane.
 
 ### Legacy Data
 
-Older project files may contain a hidden node field called `act`. The current
+Version 1 project files may contain a hidden node field called `act`. The current
 app does not use hidden `act` data. On load, legacy `act` values are converted
 into visible groups. A legacy `Beginning / Ending` act is split into separate
 `Beginning` and `Ending` groups.
 
 When saved again, the project uses visible groups and no hidden `act` fields.
+Version 2 group names and memberships are preserved during loading.
 
 ## Export
 
@@ -386,8 +474,14 @@ Important paths:
 - [src/layout-engine.ts](src/layout-engine.ts): D2/TALA adapter with fixed-position routing.
 - [src-d2](src-d2): bundled native D2 helper.
 - [scripts/build-d2.mjs](scripts/build-d2.mjs): platform-specific helper build.
-- [src/main.ts](src/main.ts): app state, graph editing, rendering, routing,
-  import/export, analysis, and inspector logic.
+- [src/main.ts](src/main.ts) connects editor state, rendering and input events.
+- [src/document.ts](src/document.ts), [src/history.ts](src/history.ts) and
+  [src/snapshots.ts](src/snapshots.ts) manage files, history and local versions.
+- [src/analysis.ts](src/analysis.ts), [src/playthrough.ts](src/playthrough.ts) and
+  [src/insights.ts](src/insights.ts) implement pacing, resource rules and reports.
+- [src/interactions.ts](src/interactions.ts) handles selection geometry, movement
+  and copying. [src/routing.ts](src/routing.ts) handles connector geometry and
+  background routing. [src/export.ts](src/export.ts) renders export formats.
 - [src/styles.css](src/styles.css): Material-style UI, canvas, nodes, groups,
   edges, welcome screen, and pacing view.
 - [src/semantics.ts](src/semantics.ts): prerequisite rules, simulation, cycles,
@@ -411,8 +505,9 @@ macOS (Apple Silicon and Intel), and Linux.
 Download the installer or package for your platform from the release assets.
 Packaged builds include the D2 engine; no additional layout software is needed.
 
-The macOS builds are ad-hoc signed but not notarized. On first launch, macOS may
-block the app until it is allowed from **System Settings > Privacy & Security**.
+Starting with 0.4.0, the macOS downloads are signed with an Apple Developer ID.
+See the release notes for notarization status. Local development builds use
+ad-hoc signing by default.
 
 ## Development
 

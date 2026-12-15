@@ -1,3 +1,43 @@
+import { snapshots, saveSnapshot, snapshot, deleteSnapshot } from "./snapshots";
+import { searchProject, showPanel, showInsights, explainLock } from "./insights";
+import { PlayRules, Playthrough, tokenKey, tokenGroups } from "./playthrough";
+import { GraphHistory, sameProject } from "./history";
+import type {
+  NodeKind, Tool, ThemeMode, ExportFormat, CenterTab, NodeResizeCorner, PuzzleNode, DependencyEdge, PuzzleGroup,
+  GraphDocumentV1, CrossTabReference, GraphTab, GraphDocumentV2, ProjectDocument, GraphTabView,
+  GraphHistorySnapshot, GraphDiagnostic, LoadedGraph, RecentGraph, Point, Rect, DragState, SelectionBoxState,
+  GroupDragState, EdgeRouteDragState, EdgeLabelDragState, Topology, GraphAnalysis, PacingLane, PacingBar,
+  RoutedNodeLayout, RoutedEdgeLayout, RoutedLayout, CrossTabPortal,
+} from "./types";
+import {
+  SNAP_GRID_SIZE, DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT, EMPTY_GRAPH_WORLD, defaultNodeColor,
+  defaultGroupColor, nodeColor, groupColor, sanitizeColor, labelForKind, labelForToken, compareNodesByPosition,
+  clamp, maxOf, minOf, round, roundZoom, escapeHtml, escapeAttribute,
+} from "./common";
+import {
+  RECOVERY_STORAGE_KEY, cloneTab, documentDataKey, readRecovery, filePathDisplayName, downloadBlob,
+  readProjectFile, writeProjectFile, graphFilenameBase, normalizeProjectDocument, loadRecentGraphs,
+  saveRecentGraphs, cloneGraphDocument, cloneEdge, cloneGroup, recentGraphId, measureGraphBounds, nextSerial,
+} from "./document";
+import {
+  type SelectionCopy, copySelection, instantiateCopy, moveSelection, rectFromPoints, rectsIntersect,
+  nodeResizeCornerLabel, resizedNodeBounds, clampGroupDragDelta, snapCoordinate, snapCoordinateWithin,
+} from "./interactions";
+import {
+  computeTopology, puzzleImpact, analyzeStructure, criticalPath, pacingNotes, layerPressureLabel,
+  criticalPathLabel,
+} from "./analysis";
+import {
+  RoutingQueue, anchorPointForNode, arrowForRoute, orthogonalizeEndpointSegments, isOrthogonalSegment,
+  arrowForLine, pathPointsFromSvgPath, manhattanizeRoutePoints, simplifyRoutePoints, segmentOrientation,
+  nearestRouteSegmentIndex, nearestPolylinePosition, pointAtPolylinePosition, compactRoutePoints,
+  measureEdgeLabel, decorateRoutedLayout, labelPathCandidates, translateRoutedLayout, distanceBetween,
+  nearestPointDistance, orthogonalPath, translatePoint,
+} from "./routing";
+import {
+  extensionForExportFormat, acceptedExtensionsForExportFormat, filterForExportFormat, ensureFileExtension,
+  isExportFormat, createExporter,
+} from "./export";
 import {
   Activity,
   createIcons,
@@ -28,285 +68,13 @@ import {
   Ungroup,
   Workflow,
 } from "lucide";
-import { loadLayoutEngine, type D2LayoutEngine, type LayoutGeometry, type LayoutMode } from "./layout-engine";
+import type { LayoutMode } from "./layout-engine";
 import { isTauri } from "@tauri-apps/api/core";
 import { ask, open as showOpenDialog, save as showSaveDialog } from "@tauri-apps/plugin-dialog";
-import { readTextFile, writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { writeFile } from "@tauri-apps/plugin-fs";
 
-import { RectangleIndex } from "./spatial-index";
 import { DependencyModel } from "./semantics";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-
-type NodeKind = "puzzle" | "gate" | "reward";
-type Tool = "select" | "node" | "connect";
-type ThemeMode = "light" | "dark";
-type ExportFormat = "png" | "jpg" | "pdf" | "svg";
-type CenterTab = "chart" | "pacing";
-type NodeResizeCorner = "nw" | "ne" | "sw" | "se";
-
-interface PuzzleNode {
-  id: string;
-  title: string;
-  note: string;
-  kind: NodeKind;
-  color: string;
-  difficulty?: number;
-  prerequisiteMode?: "all" | "any";
-  narrativeReferences?: string[];
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-interface DependencyEdge {
-  id: string;
-  from: string;
-  to: string;
-  label: string;
-  tokenType: "item" | "access" | "fact" | "state" | "permission";
-  manualRoute?: Point[];
-  manualLabelPosition?: number;
-}
-
-interface PuzzleGroup {
-  id: string;
-  name: string;
-  color: string;
-  nodeIds: string[];
-  hidden: boolean;
-}
-
-interface GraphDocumentV1 {
-  format: "depdoodle.graph";
-  version: 1;
-  title: string;
-  description?: string;
-  world?: {
-    width?: number;
-    height?: number;
-  };
-  nodes: PuzzleNode[];
-  edges: DependencyEdge[];
-  groups?: PuzzleGroup[];
-}
-
-interface CrossTabReference {
-  id: string;
-  from: string;
-  toTabId: string;
-  toNodeId: string;
-  label: string;
-  sourcePosition?: Point;
-  targetPosition?: Point;
-}
-
-interface GraphTab {
-  id: string;
-  name: string;
-  description: string;
-  world: { width: number; height: number };
-  nodes: PuzzleNode[];
-  edges: DependencyEdge[];
-  groups: PuzzleGroup[];
-  references: CrossTabReference[];
-}
-
-interface GraphDocumentV2 {
-  format: "depdoodle.graph";
-  version: 2;
-  title: string;
-  description?: string;
-  tabs: GraphTab[];
-}
-
-type ProjectDocument = GraphDocumentV1 | GraphDocumentV2;
-
-interface GraphTabView {
-  zoom: number;
-  scrollLeft: number;
-  scrollTop: number;
-  centerTab: CenterTab;
-  selectedNodeIds: string[];
-  selectedEdgeId: string | null;
-  selectedGroupId: string | null;
-  diagnosticKeys: string[];
-  focusIds: string[] | null;
-  search: string;
-  simulation: boolean;
-  completedIds: string[];
-  routes: RoutedLayout | null;
-  routesDirty: boolean;
-  routingError: string | null;
-}
-
-interface GraphHistorySnapshot {
-  project: GraphDocumentV2;
-  activeTabId: string;
-  inspectorMode: "selection" | "project";
-  selectedNodeIds: string[];
-  selectedNodeId: string | null;
-  selectedEdgeId: string | null;
-  selectedGroupId: string | null;
-}
-
-interface GraphDiagnostic {
-  key: string;
-  message: string;
-  ids: string[];
-}
-
-interface ExportBounds {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-  width: number;
-  height: number;
-}
-
-interface RasterExport {
-  canvas: HTMLCanvasElement;
-  bounds: ExportBounds;
-}
-
-interface LoadedGraph {
-  title: string;
-  sourceName: string;
-  description?: string;
-  filePath?: string;
-}
-
-interface RecentGraph {
-  id: string;
-  title: string;
-  sourceName: string;
-  openedAt: string;
-  document: GraphDocumentV2;
-  filePath?: string;
-}
-
-interface Point {
-  x: number;
-  y: number;
-}
-
-interface Rect {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-}
-
-interface DragState {
-  primaryNodeId: string;
-  nodeIds: string[];
-  startPoint: Point;
-  originPositions: Array<{
-    nodeId: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  }>;
-  offsetX: number;
-  offsetY: number;
-}
-
-interface SelectionBoxState {
-  start: Point;
-  current: Point;
-  additive: boolean;
-  initialNodeIds: Set<string>;
-  hasMoved: boolean;
-}
-
-interface GroupDragState {
-  groupId: string;
-  startPoint: Point;
-  originBounds: Rect;
-  originPositions: Array<{
-    nodeId: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  }>;
-  offsetX: number;
-  offsetY: number;
-}
-
-type EdgeSegmentOrientation = "horizontal" | "vertical" | "free";
-
-interface EdgeRouteDragState {
-  edgeId: string;
-  segmentIndex: number;
-  orientation: EdgeSegmentOrientation;
-  startPoint: Point;
-  originalPoints: Point[];
-}
-
-interface EdgeLabelDragState {
-  edgeId: string;
-  originalPosition: number;
-  startPointerPosition: number;
-}
-
-interface Topology {
-  hasCycle: boolean;
-  order: PuzzleNode[];
-  layerByNode: Map<string, number>;
-  layers: PuzzleNode[][];
-}
-
-interface GraphAnalysis {
-  roots: PuzzleNode[];
-  leaves: PuzzleNode[];
-  bottlenecks: PuzzleNode[];
-  warnings: string[];
-  topology: Topology;
-  maxLayerWidth: number;
-}
-
-interface PacingLane {
-  id: string;
-  name: string;
-  color: string;
-  nodes: PuzzleNode[];
-}
-
-interface PacingBar {
-  node: PuzzleNode;
-  laneId: string;
-  startLayer: number;
-  endLayer: number;
-  track: number;
-  incoming: number;
-  outgoing: number;
-  role: string;
-}
-
-interface RoutedNodeLayout {
-  center: Point;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-interface RoutedEdgeLayout {
-  path: string;
-  arrowPoints: Point[];
-  labelX: number;
-  labelY: number;
-}
-
-interface RoutedLayout {
-  width: number;
-  height: number;
-  nodes: Map<string, RoutedNodeLayout>;
-  edges: Map<string, RoutedEdgeLayout>;
-}
 
 declare global {
   interface Window {
@@ -319,37 +87,17 @@ declare global {
   }
 }
 
-const EDGE_LABEL_MIN_WIDTH = 68;
-const EDGE_LABEL_MAX_WIDTH = 320;
-const EDGE_LABEL_HEIGHT = 24;
-const EDGE_LABEL_HORIZONTAL_PADDING = 24;
-const EDGE_LABEL_CLEARANCE = 10;
-const EDGE_ROUTE_CLEARANCE = 8;
 const GROUP_PADDING_X = 32;
 const GROUP_PADDING_TOP = 52;
 const GROUP_PADDING_BOTTOM = 32;
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 2.5;
 const ZOOM_STEP = 1.2;
-const SNAP_GRID_SIZE = 24;
-const DEFAULT_NODE_WIDTH = SNAP_GRID_SIZE * 9;
-const DEFAULT_NODE_HEIGHT = SNAP_GRID_SIZE * 5;
-const MIN_NODE_WIDTH = 160;
-const MIN_NODE_HEIGHT = 84;
-const MAX_NODE_WIDTH = 1600;
-const MAX_NODE_HEIGHT = 1200;
-const EXPORT_PADDING = 56;
-const EXPORT_RASTER_SCALE = 2;
-const MAX_EXPORT_PIXELS = 96_000_000;
-const EXPORT_FONT_FAMILY = 'Roboto, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 const AUTO_LAYOUT_CONFIRM_MESSAGE = "Auto Layout will move all nodes and reference cards in this tab and replace its connector routes and label positions. You can undo it afterward. Continue?";
 const REROUTE_CONFIRM_MESSAGE = "Replace the routes and label positions of visible connections in this tab? Node positions will stay the same. You can undo it afterward.";
-const RECENT_GRAPHS_STORAGE_KEY = "depdoodle.recentGraphs";
 const THEME_STORAGE_KEY = "depdoodle.theme";
 const SNAP_TO_GRID_STORAGE_KEY = "depdoodle.snapToGrid";
-const EMPTY_GRAPH_WORLD = { width: 1680, height: 1040 };
-const MAX_HISTORY_DEPTH = 100;
-const RECOVERY_STORAGE_KEY = "depdoodle.recovery";
+let savedProject: GraphDocumentV2 | null = null;
 let savedDocumentKey = "";
 let documentSession = 0;
 let saving = false;
@@ -372,6 +120,7 @@ const graphTabViews = new Map<string, GraphTabView>();
 let currentGraph: LoadedGraph | null = null;
 let recentGraphs: RecentGraph[] = loadRecentGraphs();
 
+let clipboard: SelectionCopy | null = null;
 let selectedNodeIds = new Set<string>();
 let selectedNodeId: string | null = null;
 let selectedEdgeId: string | null = null;
@@ -382,10 +131,18 @@ let diagnosticEdgeIds = new Set<string>();
 let activeTool: Tool = "select";
 let pendingConnectionFrom: string | null = null;
 let dragState: DragState | null = null;
+let canvasPanState: {
+  nodeId?: string;
+  pointerId: number;
+  start: Point;
+  scrollLeft: number;
+  scrollTop: number;
+} | null = null;
 let nodeResizeState: {
   nodeId: string;
   corner: NodeResizeCorner;
   pointerId: number;
+  originalEdges: DependencyEdge[];
   start: Point;
   origin: Pick<PuzzleNode, "x" | "y" | "width" | "height">;
 } | null = null;
@@ -396,9 +153,7 @@ let edgeLabelDragState: EdgeLabelDragState | null = null;
 let nodeSerial = nodes.length + 1;
 let edgeSerial = edges.length + 1;
 let groupSerial = groups.length + 1;
-let undoStack: GraphHistorySnapshot[] = [];
-let redoStack: GraphHistorySnapshot[] = [];
-let graphEditBefore: GraphHistorySnapshot | null = null;
+const edits = new GraphHistory(captureGraphHistorySnapshot);
 let inspectorMode: "selection" | "project" = "selection";
 let graphTabDragState: { id: string; startX: number; startY: number; moved: boolean; targetId: string | null; after: boolean } | null = null;
 let suppressTabClickUntil = 0;
@@ -412,18 +167,13 @@ let referenceDragState: {
   moved: boolean;
 } | null = null;
 let suppressReferenceClick: { ownerId: string; referenceId: string; until: number } | null = null;
-let layoutEngine: D2LayoutEngine | null = null;
-let layoutEngineLoadPromise: Promise<D2LayoutEngine | null> | null = null;
+const router = new RoutingQueue();
 let layoutActionRunning = false;
 let routingError: string | null = null;
 let automaticRoutes: RoutedLayout | null = null;
 let automaticRoutesDirty = true;
-let routingRevision = 0;
-let routingContentRevision = 0;
-let automaticRoutingPromise: Promise<void> | null = null;
 let edgePreviewHandle: number | null = null;
 let nodeGhostPosition: Point | null = null;
-let edgeLabelMeasureContext: CanvasRenderingContext2D | null = null;
 let zoom = 1;
 let themeMode: ThemeMode = loadThemeMode();
 let snapToGrid = loadSnapToGrid();
@@ -432,9 +182,22 @@ let activeCenterTab: CenterTab = "chart";
 let modelNodes: PuzzleNode[] | null = null;
 let modelEdges: DependencyEdge[] | null = null;
 let cachedModel: DependencyModel;
+let skippedId: string | null = null;
 let focusNodeIds: Set<string> | null = null;
 let simulationActive = false;
 let completedNodeIds = new Set<string>();
+let playthrough: Playthrough | null = null;
+let availablePuzzles = new Set<string>();
+
+function refreshPlaythrough() {
+  if (!simulationActive) {
+    playthrough = null;
+    return;
+  }
+  playthrough = new PlayRules(dependencyModel(), edges).replay(completedNodeIds);
+  completedNodeIds = new Set(playthrough.solved);
+  availablePuzzles = new Set(playthrough.available());
+}
 
 const app = document.querySelector<HTMLDivElement>("#app");
 
@@ -452,10 +215,16 @@ app.innerHTML = `
         </button>
       </div>
       <nav class="toolbar" aria-label="Chart tools">
+        <div class="save-control">
         <button class="tool-button" id="save-graph" type="button" title="Save all graph tabs as one .depdoodle project">
           <i data-lucide="save"></i>
           <span>Save</span>
         </button>
+        <button id="save-options" class="tool-button" type="button" aria-expanded="false" aria-controls="save-menu" aria-label="More save options">▾</button>
+        <div class="export-menu" id="save-menu" hidden>
+          <button type="button" id="save-as">Save As…</button>
+          <button type="button" id="versions">Snapshots…</button>
+        </div></div>
         <div class="export-control">
           <button class="tool-button" id="export-graph" type="button" title="Export chart" aria-haspopup="menu" aria-expanded="false">
             <i data-lucide="download"></i>
@@ -552,6 +321,7 @@ app.innerHTML = `
             <i data-lucide="trash-2"></i>
           </button>
         </div>
+        <button type="button" id="welcome-versions" class="secondary-button">Browse snapshots…</button>
         <div class="recent-list" id="recent-list"></div>
       </aside>
     </main>
@@ -563,10 +333,19 @@ app.innerHTML = `
         <button id="delete-graph-tab" class="tab-action" type="button" title="Delete the active tab and its contents">Delete tab…</button>
       </div>
       <aside class="analysis-pane">
-        <section class="explorer"><label for="node-search">Find a puzzle</label>
-          <input id="node-search" type="search" placeholder="Search titles and memos" />
+        <section class="explorer"><label for="node-search">Search project</label>
+          <input id="node-search" type="search" placeholder="Puzzles, memos, tokens…" />
           <div id="search-results" class="search-results"></div>
           <button id="clear-focus" class="secondary-button" type="button" hidden>Show entire graph</button>
+        </section>
+        <section class="study">
+          <div class="pane-heading"><i data-lucide="activity"></i><h2>Explore this tab</h2></div>
+          <div class="study-actions">
+            <button type="button" data-study="tokens">Tokens</button>
+            <button type="button" data-study="bottlenecks">Bottlenecks</button>
+            <button type="button" data-study="samples">Sample playthroughs</button>
+          </div>
+          <div id="impact-report" hidden></div>
         </section>
         <section><label class="simulation-toggle"><input id="simulate-toggle" type="checkbox" /> Simulate playthrough</label>
           <div id="simulation-panel" hidden></div>
@@ -616,12 +395,13 @@ app.innerHTML = `
         </div>
 
         <section class="chart-panel" id="chart-panel" role="tabpanel" aria-labelledby="view-chart">
+          <div id="impact-banner" class="focus-banner" hidden><span></span><button type="button" id="end-impact">End preview</button></div>
           <div id="focus-banner" class="focus-banner" role="status" hidden>
             <span id="focus-count"></span><button type="button" data-clear-focus>Show entire graph</button>
           </div>
           <div class="canvas-ruler horizontal"></div>
           <div class="canvas-ruler vertical"></div>
-          <div class="canvas-scroll" id="canvas-scroll">
+          <div class="canvas-scroll" id="canvas-scroll" role="region" aria-label="Graph canvas. Scroll to zoom; right-drag to pan.">
             <div class="graph-viewport" id="graph-viewport">
               <div class="graph-space" id="graph-space">
                 <div class="group-layer" id="group-layer"></div>
@@ -646,6 +426,11 @@ app.innerHTML = `
           <div class="pane-heading">
             <i data-lucide="panel-right"></i>
             <h2 id="inspector-heading">Tab inspector</h2>
+          </div>
+          <div id="copy-actions" class="study-actions" hidden>
+            <button type="button" id="copy-selection">Copy</button>
+            <button type="button" id="duplicate-selection">Duplicate</button>
+            <button type="button" id="paste-selection">Paste</button>
           </div>
           <div id="inspector"></div>
         </section>
@@ -773,16 +558,23 @@ function handleReferenceNavigation(event: MouseEvent) {
 }
 must<HTMLElement>("#cross-tab-layer").addEventListener("pointerdown", beginReferenceDrag);
 must<HTMLElement>("#cross-tab-layer").addEventListener("click", handleReferenceNavigation);
-inspector.addEventListener("change", event => {
+function editReferenceLabel(input: HTMLInputElement) {
+  beginGraphEdit();
+  graphTabs = tabsWithActiveGraph().map(tab => tab.id === input.dataset.referenceOwner
+    ? { ...tab, references: tab.references.map(reference => reference.id === input.dataset.referenceLabel
+      ? { ...reference, label: input.value.trim() } : reference) } : tab);
+  crossTabReferences = graphTabs.find(tab => tab.id === activeGraphTabId)!.references;
+  renderCrossTabReferences();
+  noteGraphChanged();
+}
+for (const type of ["input", "change"]) inspector.addEventListener(type, event => {
   const input = (event.target as Element).closest<HTMLInputElement>("[data-reference-label]");
   if (!input) return;
-  withGraphEdit(() => {
-    graphTabs = tabsWithActiveGraph().map(tab => tab.id === input.dataset.referenceOwner
-      ? { ...tab, references: tab.references.map(reference => reference.id === input.dataset.referenceLabel
-        ? { ...reference, label: input.value.trim() } : reference) } : tab);
-    crossTabReferences = graphTabs.find(tab => tab.id === activeGraphTabId)!.references;
-    renderCrossTabReferences();
-  });
+  editReferenceLabel(input);
+  if (type === "change") commitGraphEdit();
+});
+inspector.addEventListener("focusout", event => {
+  if ((event.target as Element).matches("[data-reference-label]")) commitGraphEdit();
 });
 inspector.addEventListener("click", event => {
   handleReferenceNavigation(event);
@@ -802,6 +594,7 @@ redoButton.addEventListener("click", () => {
 
 exportButton.addEventListener("click", (event) => {
   event.stopPropagation();
+  setSaveMenu(false);
   setExportMenuOpen(!exportMenuOpen);
 });
 
@@ -866,18 +659,37 @@ must<HTMLButtonElement>("#zoom-fit").addEventListener("click", () => {
 canvasScroll.addEventListener(
   "wheel",
   (event) => {
-    if (!event.ctrlKey && !event.metaKey) {
-      return;
-    }
-
+    if (!event.deltaY) return;
     event.preventDefault();
-    setZoom(zoom * (event.deltaY > 0 ? 1 / ZOOM_STEP : ZOOM_STEP), {
+    if (canvasPanState || canvasEditGestureActive()) return;
+    const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? SNAP_GRID_SIZE
+      : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? canvasScroll.clientHeight : 1;
+    const delta = clamp(event.deltaY * unit, -100, 100);
+    setZoom(zoom * Math.exp(-delta * 0.002), {
       clientX: event.clientX,
       clientY: event.clientY,
     });
   },
   { passive: false },
 );
+
+// Capture right-clicks before node, edge, and reference handlers can edit data.
+canvasScroll.addEventListener("pointerdown", () => {
+  const selection = window.getSelection();
+  if (selection && Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index))
+    .some(range => range.intersectsNode(canvasScroll))) selection.removeAllRanges();
+}, { capture: true });
+// The webview must never start native text/image selection on the drawing
+// surface. Its selection can otherwise cover the canvas when a drag redraws
+// the element that received pointerdown. Inspector text stays selectable.
+canvasScroll.addEventListener("selectstart", event => event.preventDefault(), { capture: true });
+canvasScroll.addEventListener("dragstart", event => event.preventDefault(), { capture: true });
+canvasScroll.addEventListener("pointerdown", beginCanvasPan, { capture: true });
+canvasScroll.addEventListener("contextmenu", event => event.preventDefault());
+canvasScroll.addEventListener("auxclick", event => {
+  if (event.button === 2) { event.preventDefault(); event.stopPropagation(); }
+}, { capture: true });
+window.addEventListener("blur", () => finishCanvasPan());
 
 graphSpace.addEventListener("pointermove", (event) => {
   if (activeTool !== "node") {
@@ -924,6 +736,12 @@ graphSpace.addEventListener("pointerdown", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (document.querySelector("dialog[open]")) return;
+  if (event.key === "Escape" && canvasPanState) {
+    event.preventDefault();
+    finishCanvasPan();
+    return;
+  }
   if (event.key === "Escape" && nodeResizeState) {
     event.preventDefault();
     cancelNodeResize();
@@ -931,6 +749,22 @@ document.addEventListener("keydown", (event) => {
   }
   if (event.key === "Escape") {
     setExportMenuOpen(false);
+    setSaveMenu(false);
+  }
+
+  const target = event.target;
+  const editing = target instanceof HTMLElement &&
+    (target.matches("input, textarea, select") || target.isContentEditable);
+  if (editing && !((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s")) return;
+
+  if (currentGraph && (event.metaKey || event.ctrlKey) && !event.altKey) {
+    const key = event.key.toLowerCase();
+    if (key === "v" && clipboard) { event.preventDefault(); pasteSelection(clipboard); return; }
+    if ((key === "c" || key === "d") && (selectedNodeIds.size || selectedGroupId)) {
+      event.preventDefault();
+      copyOrDuplicate(key === "d");
+      return;
+    }
   }
 
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
@@ -951,17 +785,7 @@ document.addEventListener("keydown", (event) => {
 
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
     event.preventDefault();
-    void saveGraph();
-    return;
-  }
-
-  const target = event.target as HTMLElement | null;
-  const isEditing =
-    target?.tagName === "INPUT" ||
-    target?.tagName === "TEXTAREA" ||
-    target?.tagName === "SELECT";
-
-  if (isEditing) {
+    void saveGraph(event.shiftKey);
     return;
   }
 
@@ -1120,10 +944,6 @@ function tabsWithActiveGraph(): GraphTab[] {
     : tab);
 }
 
-function cloneTab(tab: GraphTab): GraphTab {
-  return JSON.parse(JSON.stringify(tab)) as GraphTab;
-}
-
 function createProjectDocument(clone = true): GraphDocumentV2 {
   const description = currentGraph?.description?.trim();
   return {
@@ -1135,6 +955,8 @@ function createProjectDocument(clone = true): GraphDocumentV2 {
 }
 
 function resetGraphInteraction() {
+  skippedId = null;
+  finishCanvasPan();
   pendingConnectionFrom = null;
   activeTool = "select";
   nodeGhostPosition = null;
@@ -1203,11 +1025,11 @@ function loadGraphTab(tab: GraphTab) {
   must<HTMLInputElement>("#node-search").value = view?.search ?? "";
   activeCenterTab = view?.centerTab ?? "chart";
   zoom = view?.zoom ?? 1;
-  nodeSerial = nextSerial(nodes.map(node => node.id), "n-custom-");
+  nodeSerial = nextSerial(nodes.flatMap(node => [node.id, ...node.narrativeReferences ?? []]), "n-custom-");
   edgeSerial = nextSerial(edges.map(edge => edge.id), "e-custom-");
   groupSerial = nextSerial(groups.map(group => group.id), "g-custom-");
   invalidateAutomaticRoutes(); // Results for the previous tab must never be applied here.
-  automaticRoutes = view?.routes ?? null;
+  automaticRoutes = view?.routes ?? savedAutomaticLayout();
   automaticRoutesDirty = view?.routesDirty ?? true;
   routingError = view?.routingError ?? null;
   const measured = measureGraphBounds(nodes, edges);
@@ -1343,19 +1165,6 @@ function renderGraphTabs() {
   must<HTMLElement>("#graph-tab-content").setAttribute("aria-labelledby", `graph-tab-${graphTabs.findIndex(tab => tab.id === activeGraphTabId)}`);
   const name = graphTabs.find(tab => tab.id === activeGraphTabId)?.name ?? "this tab";
   must<HTMLElement>("#checks-scope").textContent = `Checks apply only to ${name}. Cross-tab references are excluded.`;
-}
-
-interface CrossTabPortal {
-  ownerId: string;
-  reference: CrossTabReference;
-  localId: string;
-  remoteTabId: string;
-  remoteNodeId: string;
-  tabName: string;
-  nodeTitle: string;
-  incoming: boolean;
-  node: PuzzleNode;
-  edge: DependencyEdge;
 }
 
 function crossTabPortals(includeHidden = false): CrossTabPortal[] {
@@ -1544,14 +1353,14 @@ function removeCrossTabReference(ownerId: string, referenceId: string) {
 
 function captureGraphHistorySnapshot(): GraphHistorySnapshot {
   return {
-    project: createProjectDocument(), activeTabId: activeGraphTabId, inspectorMode,
+    project: createProjectDocument(false), activeTabId: activeGraphTabId, inspectorMode,
     selectedNodeIds: [...selectedNodeIds], selectedNodeId, selectedEdgeId, selectedGroupId,
   };
 }
 
 function restoreGraphHistorySnapshot(snapshot: GraphHistorySnapshot) {
   rememberActiveTabView();
-  graphTabs = snapshot.project.tabs.map(cloneTab);
+  graphTabs = snapshot.project.tabs.slice();
   for (const view of graphTabViews.values()) { view.routes = null; view.routesDirty = true; }
   if (currentGraph) currentGraph = { ...currentGraph, title: snapshot.project.title, description: snapshot.project.description };
   loadGraphTab(graphTabs.find(tab => tab.id === snapshot.activeTabId) ?? graphTabs[0]);
@@ -1565,45 +1374,17 @@ function restoreGraphHistorySnapshot(snapshot: GraphHistorySnapshot) {
   noteGraphChanged();
 }
 
-function graphHistoryDataKey(snapshot: GraphHistorySnapshot) {
-  return documentDataKey(snapshot.project);
-}
-
-function graphHistoryChanged(before: GraphHistorySnapshot, after: GraphHistorySnapshot) {
-  return graphHistoryDataKey(before) !== graphHistoryDataKey(after);
-}
-
 function beginGraphEdit() {
-  if (!currentGraph || graphEditBefore) {
-    return;
-  }
-
-  graphEditBefore = captureGraphHistorySnapshot();
+  if (currentGraph) edits.begin();
 }
 
 function commitGraphEdit() {
-  if (!graphEditBefore) {
-    updateHistoryControls();
-    return;
-  }
-
-  const before = graphEditBefore;
-  graphEditBefore = null;
-  const after = captureGraphHistorySnapshot();
-
-  if (graphHistoryChanged(before, after)) {
-    undoStack = [...undoStack, before].slice(-MAX_HISTORY_DEPTH);
-    redoStack = [];
-  }
-
+  if (edits.commit()) noteGraphChanged();
   updateHistoryControls();
-  noteGraphChanged();
 }
 
 function resetGraphHistory() {
-  undoStack = [];
-  redoStack = [];
-  graphEditBefore = null;
+  edits.reset();
   updateHistoryControls();
 }
 
@@ -1613,45 +1394,19 @@ function withGraphEdit(action: () => void) {
   commitGraphEdit();
 }
 
-function undoGraphEdit() {
-  if (!currentGraph) {
-    return;
-  }
-
-  commitGraphEdit();
-  const previous = undoStack.pop();
-
-  if (!previous) {
-    updateHistoryControls();
-    return;
-  }
-
-  redoStack = [...redoStack, captureGraphHistorySnapshot()].slice(-MAX_HISTORY_DEPTH);
-  restoreGraphHistorySnapshot(previous);
+function stepHistory(direction: "undo" | "redo") {
+  if (!currentGraph) return;
+  const snapshot = edits.step(direction);
+  if (snapshot) restoreGraphHistorySnapshot(snapshot);
   updateHistoryControls();
 }
 
-function redoGraphEdit() {
-  if (!currentGraph) {
-    return;
-  }
-
-  commitGraphEdit();
-  const next = redoStack.pop();
-
-  if (!next) {
-    updateHistoryControls();
-    return;
-  }
-
-  undoStack = [...undoStack, captureGraphHistorySnapshot()].slice(-MAX_HISTORY_DEPTH);
-  restoreGraphHistorySnapshot(next);
-  updateHistoryControls();
-}
+function undoGraphEdit() { stepHistory("undo"); }
+function redoGraphEdit() { stepHistory("redo"); }
 
 function updateHistoryControls() {
-  undoButton.disabled = !currentGraph || undoStack.length === 0;
-  redoButton.disabled = !currentGraph || redoStack.length === 0;
+  undoButton.disabled = !currentGraph || !edits.canUndo;
+  redoButton.disabled = !currentGraph || !edits.canRedo;
   undoButton.title = undoButton.disabled ? "Nothing to undo" : "Undo";
   redoButton.title = redoButton.disabled ? "Nothing to redo" : "Redo";
 }
@@ -1670,6 +1425,56 @@ function ensureButtonTooltips(root: ParentNode = document) {
   });
 }
 
+function activeTab() {
+  return tabsWithActiveGraph().find(tab => tab.id === activeGraphTabId)!;
+}
+
+function updateCopyActions() {
+  const hasSelection = !!(selectedNodeIds.size || selectedGroupId);
+  must<HTMLElement>("#copy-actions").hidden = !hasSelection && !clipboard;
+  must<HTMLButtonElement>("#copy-selection").disabled = !hasSelection;
+  must<HTMLButtonElement>("#duplicate-selection").disabled = !hasSelection;
+  must<HTMLButtonElement>("#paste-selection").disabled = !clipboard;
+  must<HTMLButtonElement>("#paste-selection").title = clipboard ? `Paste ${clipboard.nodes.length} puzzles` : "Copy puzzles first";
+}
+
+function copyOrDuplicate(duplicate: boolean) {
+  const ids = selectedGroupId ? new Set(getGroup(selectedGroupId)?.nodeIds) : selectedNodeIds;
+  if (!ids.size) return;
+  const copy = copySelection(activeTab(), ids);
+  if (duplicate) pasteSelection(copy);
+  else { clipboard = copy; updateCopyActions(); }
+}
+
+function pasteSelection(copy: SelectionCopy) {
+  if (!currentGraph || !copy.nodes.length) return;
+  commitGraphEdit();
+  const added = instantiateCopy(copy, activeTab());
+  withGraphEdit(() => {
+    nodes = nodes.concat(added.nodes);
+    edges = edges.concat(added.edges);
+    groups = groups.concat(added.groups);
+    clearSavedAutomaticRoutes();
+    invalidateAutomaticRoutes();
+    const bounds = measureGraphBounds(nodes, edges);
+    resizeWorld(Math.max(world.width, bounds.width), Math.max(world.height, bounds.height));
+    const ids = added.nodes.map(node => node.id);
+    focusNodeIds = null;
+    skippedId = null;
+    clearDiagnosticSelection();
+    pendingConnectionFrom = null;
+    activeTool = "select";
+    activeCenterTab = "chart";
+    setSelectedNodes(ids);
+    render();
+    revealNodesAtCurrentZoom(ids);
+  });
+}
+
+must<HTMLElement>("#copy-selection").addEventListener("click", () => copyOrDuplicate(false));
+must<HTMLElement>("#duplicate-selection").addEventListener("click", () => copyOrDuplicate(true));
+must<HTMLElement>("#paste-selection").addEventListener("click", () => { if (clipboard) pasteSelection(clipboard); });
+
 function addNodeAt(x: number, y: number) {
   withGraphEdit(() => {
     const position = positionNodeForPlacement(x, y);
@@ -1687,6 +1492,7 @@ function addNodeAt(x: number, y: number) {
 
     nodeSerial += 1;
     nodes = [...nodes, node];
+    clearSavedAutomaticRoutes();
     invalidateAutomaticRoutes();
     if (focusNodeIds) focusNodeIds = new Set([...focusNodeIds, node.id]);
     selectOnlyNode(node.id);
@@ -1754,6 +1560,7 @@ function openGraphDocument(document: ProjectDocument, sourceName: string, update
   const normalized = normalizeProjectDocument(document);
   documentSession += 1;
   cancelRecoveryTimer();
+  clipboard = null;
   graphTabViews.clear();
   graphTabs = normalized.tabs.map(cloneTab);
   currentGraph = { title: normalized.title, sourceName, description: normalized.description, filePath };
@@ -1762,7 +1569,8 @@ function openGraphDocument(document: ProjectDocument, sourceName: string, update
   canvasScroll.scrollLeft = 0;
   canvasScroll.scrollTop = 0;
   if (updateRecent) rememberGraph(normalized, sourceName, filePath);
-  savedDocumentKey = documentDataKey(createProjectDocument());
+  savedProject = createProjectDocument(false);
+  savedDocumentKey = documentDataKey(savedProject);
   render();
   updateSaveStatus();
 }
@@ -1770,7 +1578,9 @@ function openGraphDocument(document: ProjectDocument, sourceName: string, update
 async function showWelcomeScreen() {
   if (!(await confirmLeaveGraph())) return;
   clearRecovery();
+  documentSession += 1;
   currentGraph = null;
+  savedProject = null;
   clearDiagnosticSelection();
   clearSelection();
   activeTool = "select";
@@ -1783,12 +1593,10 @@ async function showWelcomeScreen() {
   render();
 }
 
-function documentDataKey(document: GraphDocumentV2) {
-  return JSON.stringify({ ...document, tabs: document.tabs.map(({ world: _world, ...tab }) => tab) });
-}
-
 function hasUnsavedChanges() {
-  return currentGraph !== null && documentDataKey(createProjectDocument(false)) !== savedDocumentKey;
+  if (!currentGraph) return false;
+  const project = createProjectDocument(false);
+  return savedProject ? !sameProject(project, savedProject) : documentDataKey(project) !== savedDocumentKey;
 }
 
 function cancelRecoveryTimer() {
@@ -1798,19 +1606,9 @@ function cancelRecoveryTimer() {
 
 function noteGraphChanged() {
   if (!currentGraph) return;
-  renderGraphTabs();
   cancelRecoveryTimer();
   recoveryTimer = window.setTimeout(persistRecovery, 300);
   updateSaveStatus();
-}
-
-function readRecovery(): { document: GraphDocumentV2; sourceName: string; filePath?: string; savedKey: string } | null {
-  try {
-    const raw = JSON.parse(localStorage.getItem(RECOVERY_STORAGE_KEY) ?? "null");
-    if (!isRecord(raw)) return null;
-    return { document: normalizeProjectDocument(raw.document), sourceName: stringValue(raw.sourceName, "Recovered draft"),
-      filePath: optionalString(raw.filePath), savedKey: stringValue(raw.savedKey, "") };
-  } catch { return null; }
 }
 
 function persistRecovery() {
@@ -1818,7 +1616,7 @@ function persistRecovery() {
   if (!currentGraph) return;
   try {
     if (!hasUnsavedChanges()) localStorage.removeItem(RECOVERY_STORAGE_KEY);
-    else localStorage.setItem(RECOVERY_STORAGE_KEY, JSON.stringify({ document: createProjectDocument(),
+    else localStorage.setItem(RECOVERY_STORAGE_KEY, JSON.stringify({ document: createProjectDocument(false),
       sourceName: currentGraph.sourceName, filePath: currentGraph.filePath, savedKey: savedDocumentKey }));
     recoveryAvailable = true;
   } catch { recoveryAvailable = false; }
@@ -1856,6 +1654,7 @@ function openRecoveryDraft() {
   const recovery = readRecovery();
   if (!recovery) return;
   openGraphDocument(recovery.document, recovery.sourceName, false, recovery.filePath);
+  savedProject = null;
   savedDocumentKey = recovery.savedKey;
   noteGraphChanged();
 }
@@ -1881,24 +1680,133 @@ async function openGraphFile(defaultPath?: string) {
     multiple: false, directory: false, filters: [{ name: "DepDoodle", extensions: ["depdoodle", "json"] }] });
   if (typeof path !== "string") return;
   try {
-    const graph = normalizeProjectDocument(JSON.parse(await readTextFile(path)));
+    const graph = await readProjectFile(path);
     if (!(await confirmLeaveGraph())) return;
     clearRecovery();
     openGraphDocument(graph, filePathDisplayName(path), true, path);
   } catch (error) { window.alert(error instanceof Error ? error.message : "Unable to open graph."); }
 }
 
-function refreshDerivedViews() {
-  if (simulationActive) completedNodeIds = dependencyModel().validCompleted(completedNodeIds);
-  const analysis = analyzeGraph();
-  renderNodes(analysis);
-  renderEdges();
-  renderMetrics(analysis);
-  renderWidthBars(analysis);
-  renderWarnings(analysis);
-  if (activeCenterTab === "pacing") renderPacingView(analysis);
-  renderExplorer();
-  renderSimulation();
+function refreshNodeDetails(id: string, field: "title" | "note" | "difficulty" | "color") {
+  const node = getNode(id);
+  if (!node) return;
+  const box = [...nodeLayer.querySelectorAll<HTMLElement>(".node")].find(el => el.dataset.nodeId === id);
+  if (box) {
+    if (field === "title") {
+      box.querySelector("h3")!.textContent = node.title;
+      const solve = box.querySelector("[data-toggle-solved]");
+      solve?.setAttribute("aria-label", (completedNodeIds.has(id) ? "Undo completion of " : "Mark solved: ") + node.title);
+      box.querySelectorAll<HTMLElement>("[data-resize-corner]").forEach(handle =>
+        handle.setAttribute("aria-label", "Resize " + node.title + " from " +
+          nodeResizeCornerLabel(handle.dataset.resizeCorner as NodeResizeCorner) + " corner"));
+    }
+    if (field === "note") box.querySelector("p")!.textContent = node.note;
+    if (field === "color") box.style.setProperty("--node-color", nodeColor(node));
+    if (field === "difficulty") {
+      const footer = box.querySelector(".node-footer")!;
+      footer.querySelector(".difficulty")?.remove();
+      if (node.difficulty !== undefined) {
+        const label = document.createElement("span");
+        label.className = "difficulty";
+        label.textContent = "Difficulty " + node.difficulty;
+        footer.insertBefore(label, footer.querySelector("button"));
+      }
+    }
+  }
+  if (field === "title") {
+    if (skippedId) renderImpact();
+    renderWarnings(analyzeGraph());
+    renderSimulation();
+  }
+  if ((field === "title" || field === "note") && must<HTMLInputElement>("#node-search").value) renderExplorer();
+  if (activeCenterTab === "pacing" && field !== "note") {
+    const bar = [...pacingBoard.querySelectorAll<HTMLElement>(".pacing-bar")].find(el => el.dataset.nodeId === id);
+    if (!bar) return;
+    if (field === "title") {
+      bar.querySelector(".pacing-bar-title")!.textContent = node.title;
+      bar.title = node.title + bar.dataset.detail;
+      delete bar.dataset.hasSafeCount;
+    }
+    if (field === "color") bar.style.setProperty("--node-color", nodeColor(node));
+    if (field === "difficulty") {
+      const meta = bar.querySelector(".pacing-bar-meta")!;
+      meta.textContent = meta.textContent!.replace(/ · D[0-9.]+$/, "") + (node.difficulty ? " · D" + node.difficulty : "");
+    }
+  }
+}
+
+function setSaveMenu(open: boolean) {
+  must<HTMLElement>("#save-menu").hidden = !open;
+  must<HTMLElement>("#save-options").setAttribute("aria-expanded", String(open));
+}
+must<HTMLElement>("#save-options").addEventListener("click", event => {
+  event.stopPropagation();
+  setExportMenuOpen(false);
+  setSaveMenu(must<HTMLElement>("#save-menu").hidden);
+});
+document.addEventListener("click", () => setSaveMenu(false));
+must<HTMLElement>("#save-as").addEventListener("click", () => { void saveGraph(true); });
+for (const id of ["#versions", "#welcome-versions"]) {
+  must<HTMLElement>(id).addEventListener("click", () => { void showSnapshots(); });
+}
+
+async function showSnapshots() {
+  const session = documentSession;
+  const panel = showPanel("Project snapshots", `
+    <p>These named versions stay on this device. Open a copy to experiment without changing the saved file.</p>
+    ${currentGraph ? `<form class="version-form"><input aria-label="Snapshot name" placeholder="Snapshot name" required maxlength="120">
+      <button type="submit">Create snapshot</button></form>` : ""}
+    <p role="status"></p><div class="version-list"></div>`);
+  const status = panel.querySelector<HTMLElement>("[role=status]")!;
+  const list = panel.querySelector<HTMLElement>(".version-list")!;
+  const form = panel.querySelector("form");
+  const failed = () => { status.textContent = "Could not access local snapshots. Check available storage and save a project file."; };
+  async function refresh() {
+    const versions = await snapshots();
+    list.innerHTML = versions.map(row => `<div class="version-row">
+      <div><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.project)} · ${new Date(row.created).toLocaleString()}</small></div>
+      <button data-open-version="${escapeAttribute(row.id)}">Open copy</button>
+      <button data-delete-version="${escapeAttribute(row.id)}" aria-label="Delete ${escapeAttribute(row.name)}">Delete</button></div>`).join("") || "<p>No snapshots yet.</p>";
+  }
+  form?.addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = form.querySelector("input")!;
+    if (!input.value.trim() || session !== documentSession) return;
+    const button = form.querySelector("button")!;
+    button.disabled = true;
+    try {
+      await saveSnapshot(input.value.trim(), createProjectDocument(false));
+      input.value = "";
+      status.textContent = "Snapshot created.";
+      await refresh();
+    } catch { failed(); } finally { button.disabled = false; }
+  });
+  list.addEventListener("click", async event => {
+    const button = (event.target as Element).closest("button");
+    if (!button || session !== documentSession) return;
+    button.disabled = true;
+    try {
+      const { openVersion, deleteVersion } = button.dataset;
+      if (deleteVersion) {
+        const name = button.closest(".version-row")!.querySelector("strong")!.textContent;
+        if (await graphChoice("Delete snapshot?", `Delete “${name}” from this device?`, [["cancel", "Cancel"], ["delete", "Delete"]]) === "delete") {
+          await deleteSnapshot(deleteVersion);
+          await refresh();
+        }
+      } else if (openVersion) {
+        const project = await snapshot(openVersion);
+        if (!panel.open || session !== documentSession) return;
+        panel.close();
+        if (!(await confirmLeaveGraph()) || session !== documentSession) return;
+        clearRecovery();
+        openGraphDocument(project, "Unsaved graph", false);
+        savedProject = null;
+        savedDocumentKey = "";
+        persistRecovery();
+      }
+    } catch { failed(); } finally { button.disabled = false; }
+  });
+  try { await refresh(); } catch { failed(); }
 }
 
 function setExportMenuOpen(open: boolean) {
@@ -1907,46 +1815,22 @@ function setExportMenuOpen(open: boolean) {
   exportButton.setAttribute("aria-expanded", String(exportMenuOpen));
 }
 
-async function saveGraph(): Promise<boolean> {
+async function saveGraph(saveAs = false): Promise<boolean> {
   if (!currentGraph || saving) return false;
   commitGraphEdit();
   saving = true;
   const session = documentSession;
-  const document = createProjectDocument();
+  const document = createProjectDocument(false);
   const key = documentDataKey(document);
-  const filename = graphFilename(document.title, currentGraph.sourceName, "depdoodle");
-  const contents = `${JSON.stringify(document, null, 2)}\n`;
+  updateSaveStatus();
   try {
-    if (isTauriRuntime()) {
-      let filePath = currentGraph.filePath;
-      if (filePath) {
-        try {
-          await writeTextFile(filePath, contents);
-        } catch {
-          // Older recents may predate persisted permissions. Let the user
-          // select the destination again to restore access safely.
-          filePath = undefined;
-        }
-      }
-      if (!filePath) {
-        const selected = await showSaveDialog({
-          title: "Save DepDoodle Project", defaultPath: currentGraph.filePath ?? filename,
-          filters: [{ name: "DepDoodle", extensions: ["depdoodle"] }], canCreateDirectories: true,
-        });
-        if (!selected) return false;
-        filePath = selected;
-        await writeTextFile(filePath, contents);
-      }
-      if (session !== documentSession) return false;
-      const sourceName = filePathDisplayName(filePath);
-      currentGraph = { ...currentGraph!, sourceName, filePath };
-      rememberGraph(document, sourceName, filePath);
-    } else {
-      downloadBlob(new Blob([contents], { type: "application/json" }), filename);
-      if (session !== documentSession) return false;
-      currentGraph = { ...currentGraph!, sourceName: filename };
-      rememberGraph(document, filename);
-    }
+    const destination = await writeProjectFile(document, currentGraph, saveAs, isTauriRuntime());
+    if (!destination || session !== documentSession || !currentGraph) return false;
+    currentGraph = { ...currentGraph, ...destination };
+    rememberGraph(document, destination.sourceName, destination.filePath);
+    const projectFile = inspector.querySelector("#project-file");
+    if (projectFile) projectFile.textContent = currentGraph.sourceName;
+    savedProject = document;
     savedDocumentKey = key;
     if (!hasUnsavedChanges()) clearRecovery();
     else persistRecovery();
@@ -1973,7 +1857,7 @@ async function exportGraph(format: ExportFormat) {
     const extension = extensionForExportFormat(format);
     const filename = `${basename}.${extension}`;
     // Capture the active graph before a file dialog or encoding yields control.
-    const blob = await blobForExportFormat(format);
+    const blob = await exporter().blobForExportFormat(format);
     if (isTauriRuntime()) {
       const filePath = await showSaveDialog({
         title: `Export ${tabName} as ${format.toUpperCase()}`, defaultPath: filename,
@@ -2005,481 +1889,19 @@ function createGraphDocument(): GraphDocumentV1 {
   };
 }
 
-function renderGraphToCanvas(): RasterExport {
-  refreshAutomaticRoutesIfNeeded();
-
-  const bounds = measureExportBounds();
-  const scale = exportScale(bounds.width, bounds.height);
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.ceil(bounds.width * scale));
-  canvas.height = Math.max(1, Math.ceil(bounds.height * scale));
-
-  const context = canvas.getContext("2d");
-
-  if (!context) {
-    throw new Error("Unable to create export canvas.");
-  }
-
-  context.scale(scale, scale);
-  context.translate(-bounds.left, -bounds.top);
-  drawExportBackground(context, bounds);
-  drawExportGroups(context);
-  drawExportEdges(context);
-  drawExportNodes(context);
-  drawExportReferences(context);
-
-  return { canvas, bounds };
+function exporter() {
+  return createExporter({ groups, themeMode, visibleNodes, visibleEdges, groupBounds, crossTabPortals, referenceRoute,
+    analyzeGraph, incomingEdges, outgoingEdges, routeForEdge, refreshAutomaticRoutesIfNeeded });
 }
-
-function measureExportBounds(): ExportBounds {
-  const xs: number[] = [];
-  const ys: number[] = [];
-
-  visibleNodes().forEach((node) => {
-    xs.push(node.x, node.x + node.width);
-    ys.push(node.y, node.y + node.height);
-  });
-
-  groups.forEach((group) => {
-    const bounds = groupBounds(group);
-
-    if (!bounds) {
-      return;
-    }
-
-    xs.push(bounds.left, bounds.right);
-    ys.push(bounds.top, bounds.bottom);
-  });
-
-  visibleEdges().forEach((edge) => {
-    const route = exportRouteForEdge(edge);
-
-    if (!route) {
-      return;
-    }
-
-    pathPointsFromSvgPath(route.path).forEach((point) => {
-      xs.push(point.x);
-      ys.push(point.y);
-    });
-
-    route.arrowPoints.forEach((point) => {
-      xs.push(point.x);
-      ys.push(point.y);
-    });
-
-    if (edge.label.trim()) {
-      const metrics = measureEdgeLabel(edge.label);
-      xs.push(route.labelX - metrics.width / 2, route.labelX + metrics.width / 2);
-      ys.push(route.labelY - metrics.height / 2, route.labelY + metrics.height / 2);
-    }
-  });
-
-  crossTabPortals().forEach(portal => {
-    xs.push(portal.node.x, portal.node.x + portal.node.width);
-    ys.push(portal.node.y, portal.node.y + portal.node.height);
-    referenceRoute(portal).points.forEach(point => { xs.push(point.x); ys.push(point.y); });
-  });
-
-  if (xs.length === 0 || ys.length === 0) {
-    return {
-      left: 0,
-      top: 0,
-      right: EMPTY_GRAPH_WORLD.width,
-      bottom: EMPTY_GRAPH_WORLD.height,
-      width: EMPTY_GRAPH_WORLD.width,
-      height: EMPTY_GRAPH_WORLD.height,
-    };
-  }
-
-  const left = Math.max(0, Math.floor(minOf(xs, 0) - EXPORT_PADDING));
-  const top = Math.max(0, Math.floor(minOf(ys, 0) - EXPORT_PADDING));
-  const right = Math.ceil(maxOf(xs, 0) + EXPORT_PADDING);
-  const bottom = Math.ceil(maxOf(ys, 0) + EXPORT_PADDING);
-
-  return {
-    left,
-    top,
-    right,
-    bottom,
-    width: Math.max(1, right - left),
-    height: Math.max(1, bottom - top),
-  };
-}
-
-function exportScale(width: number, height: number) {
-  const pixels = width * height;
-  const maxScale = Math.sqrt(MAX_EXPORT_PIXELS / pixels);
-
-  return Math.min(EXPORT_RASTER_SCALE, maxScale);
-}
-
-function drawExportBackground(context: CanvasRenderingContext2D, bounds: ExportBounds) {
-  const styles = exportStyles();
-  context.fillStyle = styles.surface;
-  context.fillRect(bounds.left, bounds.top, bounds.width, bounds.height);
-  context.strokeStyle = styles.grid;
-  context.lineWidth = 1;
-
-  const startX = Math.floor(bounds.left / 24) * 24;
-  const startY = Math.floor(bounds.top / 24) * 24;
-
-  for (let x = startX; x <= bounds.right; x += 24) {
-    context.beginPath();
-    context.moveTo(x, bounds.top);
-    context.lineTo(x, bounds.bottom);
-    context.stroke();
-  }
-
-  for (let y = startY; y <= bounds.bottom; y += 24) {
-    context.beginPath();
-    context.moveTo(bounds.left, y);
-    context.lineTo(bounds.right, y);
-    context.stroke();
-  }
-}
-
-function drawExportGroups(context: CanvasRenderingContext2D) {
-  const styles = exportStyles();
-
-  groups.forEach((group) => {
-    const bounds = groupBounds(group);
-
-    if (!bounds) {
-      return;
-    }
-
-    const groupColorValue = groupColor(group);
-    context.save();
-    context.fillStyle = mixCssColors(groupColorValue, styles.groupSurfaceTint, styles.surface);
-    context.strokeStyle = mixCssColors(groupColorValue, styles.groupStrokeTint, styles.outlineVariant);
-    context.lineWidth = 1.5;
-    context.setLineDash([8, 6]);
-    roundedRect(context, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, 10);
-    context.fill();
-    context.stroke();
-    context.setLineDash([]);
-    context.fillStyle = styles.textVariant;
-    context.font = exportFont(13, 700);
-    context.textBaseline = "middle";
-    context.textAlign = "left";
-    context.fillText(group.name.trim() || "Untitled group", bounds.left + 16, bounds.top + 22, bounds.right - bounds.left - 32);
-    context.restore();
-  });
-}
-
-function drawExportEdges(context: CanvasRenderingContext2D) {
-  const styles = exportStyles();
-
-  visibleEdges().forEach((edge) => {
-    const route = exportRouteForEdge(edge);
-
-    if (!route) {
-      return;
-    }
-
-    context.save();
-    context.strokeStyle = styles.edge;
-    context.lineWidth = 2.2;
-    context.lineCap = "butt";
-    context.lineJoin = "miter";
-    context.stroke(new Path2D(route.path));
-    context.restore();
-
-    if (route.arrowPoints.length > 0) {
-      context.save();
-      context.fillStyle = styles.edge;
-      context.beginPath();
-      route.arrowPoints.forEach((point, index) => {
-        if (index === 0) {
-          context.moveTo(point.x, point.y);
-          return;
-        }
-
-        context.lineTo(point.x, point.y);
-      });
-      context.closePath();
-      context.fill();
-      context.restore();
-    }
-  });
-
-  visibleEdges().forEach((edge) => {
-    const route = exportRouteForEdge(edge);
-
-    if (!route) {
-      return;
-    }
-
-    const label = edge.label.trim();
-
-    if (!label) {
-      return;
-    }
-
-    const metrics = measureEdgeLabel(label);
-    const x = route.labelX - metrics.width / 2;
-    const y = route.labelY - metrics.height / 2;
-    context.save();
-    context.fillStyle = styles.edgeLabelSurface;
-    context.strokeStyle = styles.outlineVariant;
-    context.lineWidth = 1;
-    roundedRect(context, x, y, metrics.width, metrics.height, 6);
-    context.fill();
-    context.stroke();
-    context.fillStyle = styles.textVariant;
-    context.font = exportFont(12, 500);
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.fillText(label, route.labelX, route.labelY + 1, metrics.width - 16);
-    context.restore();
-  });
-}
-
-function drawExportNodes(context: CanvasRenderingContext2D) {
-  const styles = exportStyles();
-  const analysis = analyzeGraph();
-  const roots = new Set(analysis.roots.map((node) => node.id));
-  const leaves = new Set(analysis.leaves.map((node) => node.id));
-
-  visibleNodes().sort(compareNodesByPosition).forEach((node) => {
-    const nodeColorValue = nodeColor(node);
-    const nodeSurface = mixCssColors(nodeColorValue, styles.nodeSurfaceTint, styles.surfaceLowest);
-    const borderColor = mixCssColors(nodeColorValue, 0.24, styles.outlineVariant);
-    const role = roots.has(node.id) ? "Root" : leaves.has(node.id) ? "Leaf" : "Linked";
-    const incoming = incomingEdges(node.id).length;
-    const outgoing = outgoingEdges(node.id).length;
-
-    context.save();
-    context.shadowColor = styles.shadow;
-    context.shadowBlur = 10;
-    context.shadowOffsetY = 2;
-    context.fillStyle = nodeSurface;
-    roundedRect(context, node.x, node.y, node.width, node.height, 8);
-    context.fill();
-    context.shadowColor = "transparent";
-    context.strokeStyle = borderColor;
-    context.lineWidth = 1;
-    context.stroke();
-
-    context.beginPath();
-    roundedRect(context, node.x, node.y, node.width, node.height, 8);
-    context.clip();
-
-    drawExportNodeTopline(context, node, role, nodeColorValue, styles);
-    drawExportNodeBody(context, node, styles);
-    drawExportNodeFooter(context, node, incoming, outgoing, styles);
-    context.restore();
-  });
-}
-
-function drawExportNodeTopline(
-  context: CanvasRenderingContext2D,
-  node: PuzzleNode,
-  role: string,
-  nodeColorValue: string,
-  styles: ReturnType<typeof exportStyles>,
-) {
-  const x = node.x + 12;
-  const y = node.y + 13;
-
-  context.save();
-  context.fillStyle = nodeColorValue;
-  context.strokeStyle = styles.swatchBorder;
-  context.lineWidth = 2;
-  context.beginPath();
-  context.arc(x + 9, y + 9, 8, 0, Math.PI * 2);
-  context.fill();
-  context.stroke();
-
-  context.fillStyle = styles.textVariant;
-  context.font = exportFont(11, 500);
-  context.textAlign = "left";
-  context.textBaseline = "middle";
-  context.fillText(labelForKind(node.kind), x + 27, y + 9, Math.max(0, node.width - 96));
-  context.textAlign = "right";
-  context.fillText(role, node.x + node.width - 12, y + 9, 56);
-  context.restore();
-}
-
-function drawExportNodeBody(context: CanvasRenderingContext2D, node: PuzzleNode, styles: ReturnType<typeof exportStyles>) {
-  const contentX = node.x + 12;
-  const contentWidth = node.width - 24;
-  context.save();
-  context.fillStyle = styles.text;
-  context.font = exportFont(14, 700);
-  context.textAlign = "left";
-  context.textBaseline = "top";
-  const titleLines = drawWrappedText(context, node.title, contentX, node.y + 40, contentWidth, 17, 2);
-
-  context.fillStyle = styles.textVariant;
-  context.font = exportFont(11, 400);
-  const noteY = node.y + 42 + titleLines * 17;
-  const footerTop = node.y + node.height - 35;
-  const availableNoteLines = Math.max(0, Math.floor((footerTop - noteY - 4) / 14));
-
-  if (availableNoteLines > 0) {
-    drawWrappedText(context, node.note, contentX, noteY, contentWidth, 14, availableNoteLines);
-  }
-  context.restore();
-}
-
-function drawExportNodeFooter(
-  context: CanvasRenderingContext2D,
-  node: PuzzleNode,
-  incoming: number,
-  outgoing: number,
-  styles: ReturnType<typeof exportStyles>,
-) {
-  const y = node.y + node.height - 28;
-
-  context.save();
-  context.strokeStyle = styles.outlineVariant;
-  context.lineWidth = 1;
-  context.beginPath();
-  context.moveTo(node.x + 12, node.y + node.height - 35);
-  context.lineTo(node.x + node.width - 12, node.y + node.height - 35);
-  context.stroke();
-
-  context.fillStyle = styles.textVariant;
-  context.font = exportFont(11, 500);
-  context.textBaseline = "middle";
-  context.textAlign = "left";
-  context.fillText(`${incoming} in`, node.x + 12, y);
-  context.textAlign = "center";
-  context.fillText(`${outgoing} out`, node.x + node.width / 2, y);
-
-  if (typeof node.difficulty === "number") {
-    context.textAlign = "right";
-    context.fillText(`Difficulty ${node.difficulty}`, node.x + node.width - 12, y);
-  }
-
-  context.restore();
-}
-
-function drawWrappedText(
-  context: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  maxWidth: number,
-  lineHeight: number,
-  maxLines: number,
-) {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-
-  if (words.length === 0 || maxLines <= 0) {
-    return 0;
-  }
-
-  const lines: string[] = [];
-  let currentLine = "";
-
-  words.forEach((word) => {
-    const candidate = currentLine ? `${currentLine} ${word}` : word;
-
-    if (context.measureText(candidate).width <= maxWidth || !currentLine) {
-      currentLine = candidate;
-      return;
-    }
-
-    lines.push(currentLine);
-    currentLine = word;
-  });
-
-  if (currentLine) {
-    lines.push(currentLine);
-  }
-
-  lines.slice(0, maxLines).forEach((line, index) => {
-    const isLastVisibleLine = index === maxLines - 1 && lines.length > maxLines;
-    const output = isLastVisibleLine ? ellipsizeText(context, line, maxWidth) : line;
-    context.fillText(output, x, y + index * lineHeight, maxWidth);
-  });
-
-  return Math.min(lines.length, maxLines);
-}
-
-function ellipsizeText(context: CanvasRenderingContext2D, text: string, maxWidth: number) {
-  if (context.measureText(text).width <= maxWidth) {
-    return text;
-  }
-
-  let output = text;
-
-  while (output.length > 0 && context.measureText(`${output}...`).width > maxWidth) {
-    output = output.slice(0, -1);
-  }
-
-  return `${output.trimEnd()}...`;
-}
-
-function wrapTextLinesForFont(text: string, maxWidth: number, font: string, maxLines: number) {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-
-  if (words.length === 0 || maxLines <= 0) {
-    return [];
-  }
-
-  const lines: string[] = [];
-  let currentLine = "";
-
-  words.forEach((word) => {
-    const candidate = currentLine ? `${currentLine} ${word}` : word;
-
-    if (measureExportText(candidate, font) <= maxWidth || !currentLine) {
-      currentLine = candidate;
-      return;
-    }
-
-    lines.push(currentLine);
-    currentLine = word;
-  });
-
-  if (currentLine) {
-    lines.push(currentLine);
-  }
-
-  return lines
-    .slice(0, maxLines)
-    .map((line, index) => {
-      const isLastVisibleLine = index === maxLines - 1 && lines.length > maxLines;
-      return ellipsizeTextForFont(isLastVisibleLine ? `${line}...` : line, maxWidth, font);
-    });
-}
-
-function ellipsizeTextForFont(text: string, maxWidth: number, font: string) {
-  if (measureExportText(text, font) <= maxWidth) {
-    return text;
-  }
-
-  let output = text.replace(/\.*$/, "");
-
-  while (output.length > 0 && measureExportText(`${output}...`, font) > maxWidth) {
-    output = output.slice(0, -1);
-  }
-
-  return `${output.trimEnd()}...`;
-}
-
-function measureExportText(text: string, font: string) {
-  if (!edgeLabelMeasureContext) {
-    edgeLabelMeasureContext = document.createElement("canvas").getContext("2d");
-  }
-
-  if (!edgeLabelMeasureContext) {
-    return text.length * 7.2;
-  }
-
-  edgeLabelMeasureContext.font = font;
-  return edgeLabelMeasureContext.measureText(text).width;
-}
-
-function exportRouteForEdge(edge: DependencyEdge): RoutedEdgeLayout | null {
-  return routeForEdge(edge);
-}
+function renderGraphToCanvas() { return exporter().renderGraphToCanvas(); }
+function renderGraphToSvgBlob() { return exporter().renderGraphToSvgBlob(); }
 
 function routeForEdge(edge: DependencyEdge): RoutedEdgeLayout | null {
+  if (!edge.manualRoute && edge.automaticRoute) {
+    const { points, labelPosition } = edge.automaticRoute;
+    const label = pointAtPolylinePosition(points, edge.manualLabelPosition ?? labelPosition);
+    return { path: orthogonalPath(points), arrowPoints: arrowForRoute(points), labelX: label.x, labelY: label.y };
+  }
   const baseRoute = baseRouteForEdge(edge);
 
   if (!baseRoute) {
@@ -2612,141 +2034,6 @@ function routePointsForEdge(edge: DependencyEdge, points: Point[]) {
   return compactRoutePoints(orthogonalizeEndpointSegments(adjusted, from, to));
 }
 
-function anchorPointForNode(node: PuzzleNode, neighbor: Point): Point {
-  const left = node.x;
-  const right = node.x + node.width;
-  const top = node.y;
-  const bottom = node.y + node.height;
-  const centerX = node.x + node.width / 2;
-  const centerY = node.y + node.height / 2;
-  const dx = neighbor.x - centerX;
-  const dy = neighbor.y - centerY;
-  const horizontalWeight = Math.abs(dx) / Math.max(node.width, 1);
-  const verticalWeight = Math.abs(dy) / Math.max(node.height, 1);
-  const inset = 16;
-
-  if (horizontalWeight >= verticalWeight) {
-    return {
-      x: dx >= 0 ? right : left,
-      y: clamp(neighbor.y, top + inset, bottom - inset),
-    };
-  }
-
-  return {
-    x: clamp(neighbor.x, left + inset, right - inset),
-    y: dy >= 0 ? bottom : top,
-  };
-}
-
-function arrowForRoute(points: Point[]) {
-  const end = points[points.length - 1];
-
-  if (!end) {
-    return [];
-  }
-
-  for (let index = points.length - 2; index >= 0; index -= 1) {
-    const start = points[index];
-
-    if (start && distanceBetween(start, end) > 0.1) {
-      return arrowForLine(start, end);
-    }
-  }
-
-  return [];
-}
-
-function orthogonalizeEndpointSegments(points: Point[], from: PuzzleNode, to: PuzzleNode) {
-  if (points.length < 2) {
-    return points;
-  }
-
-  const result = points.map((point) => ({ ...point }));
-  const first = result[0];
-  const second = result[1];
-
-  if (first && second && !isOrthogonalSegment(first, second)) {
-    result.splice(1, 0, bendPointForNodeAnchor(first, second, from));
-  }
-
-  const last = result[result.length - 1];
-  const penultimate = result[result.length - 2];
-
-  if (last && penultimate && !isOrthogonalSegment(penultimate, last)) {
-    result.splice(result.length - 1, 0, bendPointForNodeAnchor(last, penultimate, to));
-  }
-
-  return result;
-}
-
-function isOrthogonalSegment(start: Point, end: Point) {
-  return Math.abs(start.x - end.x) < 0.1 || Math.abs(start.y - end.y) < 0.1;
-}
-
-function bendPointForNodeAnchor(anchor: Point, neighbor: Point, node: PuzzleNode): Point {
-  const side = nodeAnchorSide(node, anchor);
-
-  return side === "left" || side === "right"
-    ? { x: neighbor.x, y: anchor.y }
-    : { x: anchor.x, y: neighbor.y };
-}
-
-function nodeAnchorSide(node: PuzzleNode, anchor: Point) {
-  const leftDistance = Math.abs(anchor.x - node.x);
-  const rightDistance = Math.abs(anchor.x - (node.x + node.width));
-  const topDistance = Math.abs(anchor.y - node.y);
-  const bottomDistance = Math.abs(anchor.y - (node.y + node.height));
-  const smallest = Math.min(leftDistance, rightDistance, topDistance, bottomDistance);
-
-  if (smallest === leftDistance) {
-    return "left";
-  }
-
-  if (smallest === rightDistance) {
-    return "right";
-  }
-
-  if (smallest === topDistance) {
-    return "top";
-  }
-
-  return "bottom";
-}
-
-function arrowForLine(start: Point, end: Point) {
-  const angle = Math.atan2(end.y - start.y, end.x - start.x);
-  const size = 12;
-  const wing = 5.4;
-  const back = {
-    x: end.x - Math.cos(angle) * size,
-    y: end.y - Math.sin(angle) * size,
-  };
-  const perpendicular = angle + Math.PI / 2;
-
-  return [
-    end,
-    {
-      x: back.x + Math.cos(perpendicular) * wing,
-      y: back.y + Math.sin(perpendicular) * wing,
-    },
-    {
-      x: back.x - Math.cos(perpendicular) * wing,
-      y: back.y - Math.sin(perpendicular) * wing,
-    },
-  ];
-}
-
-function pathPointsFromSvgPath(path: string) {
-  const values = path.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
-  const points: Point[] = [];
-
-  for (let index = 0; index + 1 < values.length; index += 2) {
-    points.push({ x: values[index], y: values[index + 1] });
-  }
-
-  return points;
-}
-
 function movedRoutePoints(state: EdgeRouteDragState, point: Point) {
   const points = state.originalPoints.map((routePoint) => ({ ...routePoint }));
   const start = points[state.segmentIndex];
@@ -2779,78 +2066,6 @@ function cleanManualRoutePoints(points: Point[]) {
   return simplifyRoutePoints(manhattanizeRoutePoints(compactRoutePoints(points.map(clampPointToWorld))));
 }
 
-function manhattanizeRoutePoints(points: Point[]) {
-  if (points.length < 2) {
-    return points;
-  }
-
-  const result: Point[] = [{ ...points[0] }];
-
-  for (const point of points.slice(1)) {
-    const previous = result[result.length - 1];
-
-    if (!previous) {
-      result.push({ ...point });
-      continue;
-    }
-
-    if (!isOrthogonalSegment(previous, point)) {
-      const beforePrevious = result[result.length - 2];
-      result.push(bendPointForSegment(previous, point, beforePrevious));
-    }
-
-    result.push({ ...point });
-  }
-
-  return result;
-}
-
-function bendPointForSegment(start: Point, end: Point, previous?: Point) {
-  const previousOrientation = previous ? segmentOrientation(previous, start) : null;
-
-  if (previousOrientation === "vertical") {
-    return { x: start.x, y: end.y };
-  }
-
-  if (previousOrientation === "horizontal") {
-    return { x: end.x, y: start.y };
-  }
-
-  return Math.abs(end.x - start.x) >= Math.abs(end.y - start.y)
-    ? { x: end.x, y: start.y }
-    : { x: start.x, y: end.y };
-}
-
-function simplifyRoutePoints(points: Point[]) {
-  let simplified = compactRoutePoints(points);
-  let changed = true;
-
-  while (changed) {
-    changed = false;
-
-    for (let index = 1; index < simplified.length - 1; index += 1) {
-      const previous = simplified[index - 1];
-      const point = simplified[index];
-      const next = simplified[index + 1];
-
-      if (areCollinear(previous, point, next)) {
-        simplified = [...simplified.slice(0, index), ...simplified.slice(index + 1)];
-        changed = true;
-        break;
-      }
-    }
-  }
-
-  return compactRoutePoints(simplified);
-}
-
-function areCollinear(a: Point, b: Point, c: Point) {
-  return (
-    (Math.abs(a.x - b.x) < 0.1 && Math.abs(b.x - c.x) < 0.1) ||
-    (Math.abs(a.y - b.y) < 0.1 && Math.abs(b.y - c.y) < 0.1)
-  );
-}
-
 function routeDragCoordinate(value: number, axis: "x" | "y") {
   const max = axis === "x" ? world.width : world.height;
 
@@ -2861,147 +2076,6 @@ function routeDragCoordinate(value: number, axis: "x" | "y") {
   return clamp(value, 0, max);
 }
 
-function segmentOrientation(start: Point, end: Point): EdgeSegmentOrientation {
-  const deltaX = Math.abs(end.x - start.x);
-  const deltaY = Math.abs(end.y - start.y);
-
-  if (deltaX < 1 && deltaY < 1) {
-    return "free";
-  }
-
-  return deltaX >= deltaY ? "horizontal" : "vertical";
-}
-
-function nearestRouteSegmentIndex(point: Point, points: Point[]) {
-  if (points.length < 2) {
-    return null;
-  }
-
-  let bestIndex = 0;
-  let bestDistance = Number.POSITIVE_INFINITY;
-
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const distance = distanceToSegment(point, points[index], points[index + 1]);
-
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestIndex = index;
-    }
-  }
-
-  return bestIndex;
-}
-
-function nearestPolylinePosition(point: Point, points: Point[]) {
-  const totalLength = polylineLength(points);
-
-  if (totalLength === 0) {
-    return 0.5;
-  }
-
-  let bestDistance = Number.POSITIVE_INFINITY;
-  let bestDistanceAlongPath = 0;
-  let travelled = 0;
-
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const start = points[index];
-    const end = points[index + 1];
-    const segmentLength = distanceBetween(start, end);
-
-    if (segmentLength === 0) {
-      continue;
-    }
-
-    const projection = projectedPointOnSegment(point, start, end);
-    const distance = distanceBetween(point, projection.point);
-
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestDistanceAlongPath = travelled + segmentLength * projection.t;
-    }
-
-    travelled += segmentLength;
-  }
-
-  return clamp(bestDistanceAlongPath / totalLength, 0, 1);
-}
-
-function pointAtPolylinePosition(points: Point[], position: number): Point {
-  if (points.length === 0) {
-    return { x: 0, y: 0 };
-  }
-
-  if (points.length === 1) {
-    return points[0];
-  }
-
-  const totalLength = polylineLength(points);
-
-  if (totalLength === 0) {
-    return midpoint(points);
-  }
-
-  const targetDistance = clamp(position, 0, 1) * totalLength;
-  let travelled = 0;
-
-  for (let index = 0; index < points.length - 1; index += 1) {
-    const start = points[index];
-    const end = points[index + 1];
-    const segmentLength = distanceBetween(start, end);
-
-    if (segmentLength === 0) {
-      continue;
-    }
-
-    if (travelled + segmentLength >= targetDistance) {
-      const t = (targetDistance - travelled) / segmentLength;
-
-      return {
-        x: start.x + (end.x - start.x) * t,
-        y: start.y + (end.y - start.y) * t,
-      };
-    }
-
-    travelled += segmentLength;
-  }
-
-  return points[points.length - 1];
-}
-
-function polylineLength(points: Point[]) {
-  let length = 0;
-
-  for (let index = 0; index < points.length - 1; index += 1) {
-    length += distanceBetween(points[index], points[index + 1]);
-  }
-
-  return length;
-}
-
-function distanceToSegment(point: Point, start: Point, end: Point) {
-  return distanceBetween(point, projectedPointOnSegment(point, start, end).point);
-}
-
-function projectedPointOnSegment(point: Point, start: Point, end: Point) {
-  const deltaX = end.x - start.x;
-  const deltaY = end.y - start.y;
-  const lengthSquared = deltaX * deltaX + deltaY * deltaY;
-
-  if (lengthSquared === 0) {
-    return { point: start, t: 0 };
-  }
-
-  const t = clamp(((point.x - start.x) * deltaX + (point.y - start.y) * deltaY) / lengthSquared, 0, 1);
-
-  return {
-    point: {
-      x: start.x + deltaX * t,
-      y: start.y + deltaY * t,
-    },
-    t,
-  };
-}
-
 function clampPointToWorld(point: Point): Point {
   return {
     x: clamp(point.x, 0, world.width),
@@ -3009,568 +2083,8 @@ function clampPointToWorld(point: Point): Point {
   };
 }
 
-function compactRoutePoints(points: Point[]) {
-  const compacted: Point[] = [];
-
-  for (const point of points) {
-    const previous = compacted[compacted.length - 1];
-
-    if (!previous || distanceBetween(previous, point) > 0.1) {
-      compacted.push(point);
-    }
-  }
-
-  return compacted;
-}
-
-function renderGraphToSvgBlob() {
-  refreshAutomaticRoutesIfNeeded();
-
-  return new Blob([renderGraphToSvg(measureExportBounds())], {
-    type: "image/svg+xml;charset=utf-8",
-  });
-}
-
-function renderGraphToSvg(bounds: ExportBounds) {
-  const styles = exportStyles();
-  const isDark = document.documentElement.dataset.theme === "dark";
-  const shadowOpacity = isDark ? 0.36 : 0.18;
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="${bounds.width}" height="${bounds.height}" viewBox="${bounds.left} ${bounds.top} ${bounds.width} ${bounds.height}">
-  <defs>
-    <filter id="node-shadow" x="-20%" y="-20%" width="140%" height="150%">
-      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000000" flood-opacity="${shadowOpacity}" />
-    </filter>
-  </defs>
-  <rect x="${bounds.left}" y="${bounds.top}" width="${bounds.width}" height="${bounds.height}" fill="${escapeAttribute(styles.surface)}" />
-  ${svgGrid(bounds, styles)}
-  ${svgGroups(styles)}
-  ${svgEdges(styles)}
-  ${svgNodes(styles)}
-  ${svgReferences(styles)}
-</svg>
-`;
-}
-
-function svgGrid(bounds: ExportBounds, styles: ReturnType<typeof exportStyles>) {
-  const lines: string[] = [];
-  const startX = Math.floor(bounds.left / 24) * 24;
-  const startY = Math.floor(bounds.top / 24) * 24;
-
-  for (let x = startX; x <= bounds.right; x += 24) {
-    lines.push(`<line x1="${x}" y1="${bounds.top}" x2="${x}" y2="${bounds.bottom}" />`);
-  }
-
-  for (let y = startY; y <= bounds.bottom; y += 24) {
-    lines.push(`<line x1="${bounds.left}" y1="${y}" x2="${bounds.right}" y2="${y}" />`);
-  }
-
-  return `<g stroke="${escapeAttribute(styles.grid)}" stroke-width="1" shape-rendering="crispEdges">${lines.join("")}</g>`;
-}
-
-function svgGroups(styles: ReturnType<typeof exportStyles>) {
-  return groups
-    .map((group) => {
-      const bounds = groupBounds(group);
-
-      if (!bounds) {
-        return "";
-      }
-
-      const width = bounds.right - bounds.left;
-      const height = bounds.bottom - bounds.top;
-      const groupColorValue = groupColor(group);
-      const surface = mixCssColors(groupColorValue, styles.groupSurfaceTint, styles.surface);
-      const stroke = mixCssColors(groupColorValue, styles.groupStrokeTint, styles.outlineVariant);
-
-      return `<g>
-        <rect x="${bounds.left}" y="${bounds.top}" width="${width}" height="${height}" rx="10" fill="${escapeAttribute(surface)}" stroke="${escapeAttribute(stroke)}" stroke-width="1.5" stroke-dasharray="8 6" />
-        <text x="${bounds.left + 16}" y="${bounds.top + 22}" fill="${escapeAttribute(styles.textVariant)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="13" font-weight="700" dominant-baseline="middle">${escapeHtml(group.name.trim() || "Untitled group")}</text>
-      </g>`;
-    })
-    .join("");
-}
-
-function svgEdges(styles: ReturnType<typeof exportStyles>) {
-  const edgeLines = visibleEdges()
-    .map((edge) => {
-      const route = exportRouteForEdge(edge);
-
-      if (!route) {
-        return "";
-      }
-
-      const arrow = route.arrowPoints.length
-        ? `<polygon points="${route.arrowPoints.map((point) => `${round(point.x)},${round(point.y)}`).join(" ")}" fill="${escapeAttribute(styles.edge)}" />`
-        : "";
-
-      return `<g>
-        <path d="${escapeAttribute(route.path)}" fill="none" stroke="${escapeAttribute(styles.edge)}" stroke-width="2.2" stroke-linecap="butt" stroke-linejoin="miter" />
-        ${arrow}
-      </g>`;
-    })
-    .join("");
-  const edgeLabels = visibleEdges()
-    .map((edge) => {
-      const route = exportRouteForEdge(edge);
-      const label = edge.label.trim();
-
-      if (!route || !label) {
-        return "";
-      }
-
-      const metrics = measureEdgeLabel(label);
-      const text = ellipsizeTextForFont(label, metrics.width - 16, exportFont(12, 500));
-
-      return `<g>
-        <rect x="${round(route.labelX - metrics.width / 2)}" y="${round(route.labelY - metrics.height / 2)}" width="${metrics.width}" height="${metrics.height}" rx="6" fill="${escapeAttribute(styles.edgeLabelSurface)}" stroke="${escapeAttribute(styles.outlineVariant)}" />
-        <text x="${round(route.labelX)}" y="${round(route.labelY + 1)}" fill="${escapeAttribute(styles.textVariant)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="12" font-weight="500" text-anchor="middle" dominant-baseline="middle">${escapeHtml(text)}</text>
-      </g>`;
-    })
-    .join("");
-
-  return `<g>${edgeLines}${edgeLabels}</g>`;
-}
-
-function referenceColor() {
-  return themeMode === "dark" ? "#bba0ed" : "#7455ab";
-}
-
-function svgReferences(styles: ReturnType<typeof exportStyles>) {
-  return crossTabPortals().map(portal => {
-    const { x, y, width, height } = portal.node;
-    const route = referenceRoute(portal);
-    const line = (text: string, offset: number, size: number) => `<text x="${x + 12}" y="${y + offset}" fill="${escapeAttribute(styles.text)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="${size}">${escapeHtml(ellipsizeTextForFont(text, width - 24, exportFont(size, 500)))}</text>`;
-    return `<g><path d="${route.path}" fill="none" stroke="${referenceColor()}" stroke-width="2" stroke-dasharray="7 5" />
-      <polygon points="${route.arrow.map(point => `${point.x},${point.y}`).join(" ")}" fill="${referenceColor()}" />
-      <rect x="${x}" y="${y}" width="${width}" height="${height}" rx="8" fill="${escapeAttribute(styles.surface)}" stroke="${referenceColor()}" stroke-dasharray="7 5" />
-      ${line(`${portal.incoming ? "From" : "To"} another tab ↗`, 18, 10)}${line(portal.nodeTitle, 39, 13)}
-      ${line(portal.tabName, 59, 12)}${portal.reference.label ? line(portal.reference.label, 78, 11) : ""}</g>`;
-  }).join("");
-}
-
-function drawExportReferences(context: CanvasRenderingContext2D) {
-  const styles = exportStyles();
-  crossTabPortals().forEach(portal => {
-    const { x, y, width, height } = portal.node;
-    const route = referenceRoute(portal);
-    context.save();
-    context.strokeStyle = referenceColor();
-    context.lineWidth = 2;
-    context.setLineDash([7, 5]);
-    context.stroke(new Path2D(route.path));
-    context.fillStyle = styles.surface;
-    roundedRect(context, x, y, width, height, 8);
-    context.fill();
-    context.stroke();
-    context.setLineDash([]);
-    context.fillStyle = referenceColor();
-    context.beginPath();
-    route.arrow.forEach((point, index) => index ? context.lineTo(point.x, point.y) : context.moveTo(point.x, point.y));
-    context.closePath();
-    context.fill();
-    context.fillStyle = styles.text;
-    context.textAlign = "left";
-    context.textBaseline = "alphabetic";
-    const line = (text: string, offset: number, size: number) => {
-      context.font = exportFont(size, 500);
-      context.fillText(ellipsizeTextForFont(text, width - 24, context.font), x + 12, y + offset);
-    };
-    line(`${portal.incoming ? "From" : "To"} another tab ↗`, 18, 10);
-    line(portal.nodeTitle, 39, 13);
-    line(portal.tabName, 59, 12);
-    if (portal.reference.label) line(portal.reference.label, 78, 11);
-    context.restore();
-  });
-}
-
-function svgNodes(styles: ReturnType<typeof exportStyles>) {
-  const analysis = analyzeGraph();
-  const roots = new Set(analysis.roots.map((node) => node.id));
-  const leaves = new Set(analysis.leaves.map((node) => node.id));
-
-  return visibleNodes()
-    .sort(compareNodesByPosition)
-    .map((node, index) => {
-      const nodeColorValue = nodeColor(node);
-      const nodeSurface = mixCssColors(nodeColorValue, styles.nodeSurfaceTint, styles.surfaceLowest);
-      const borderColor = mixCssColors(nodeColorValue, 0.24, styles.outlineVariant);
-      const role = roots.has(node.id) ? "Root" : leaves.has(node.id) ? "Leaf" : "Linked";
-      const incoming = incomingEdges(node.id).length;
-      const outgoing = outgoingEdges(node.id).length;
-      const clipId = `node-clip-${index}`;
-
-      return `<g>
-        <rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="8" fill="${escapeAttribute(nodeSurface)}" stroke="${escapeAttribute(borderColor)}" filter="url(#node-shadow)" />
-        <clipPath id="${clipId}"><rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="8" /></clipPath>
-        <g clip-path="url(#${clipId})">
-          ${svgNodeTopline(node, role, nodeColorValue, styles)}
-          ${svgNodeBody(node, styles)}
-          ${svgNodeFooter(node, incoming, outgoing, styles)}
-        </g>
-      </g>`;
-    })
-    .join("");
-}
-
-function svgNodeTopline(
-  node: PuzzleNode,
-  role: string,
-  nodeColorValue: string,
-  styles: ReturnType<typeof exportStyles>,
-) {
-  const x = node.x + 12;
-  const y = node.y + 13;
-
-  return `<g>
-    <circle cx="${x + 9}" cy="${y + 9}" r="8" fill="${escapeAttribute(nodeColorValue)}" stroke="${escapeAttribute(styles.swatchBorder)}" stroke-width="2" />
-    <text x="${x + 27}" y="${y + 9}" fill="${escapeAttribute(styles.textVariant)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="11" font-weight="500" dominant-baseline="middle">${escapeHtml(labelForKind(node.kind))}</text>
-    <text x="${node.x + node.width - 12}" y="${y + 9}" fill="${escapeAttribute(styles.textVariant)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="11" font-weight="500" text-anchor="end" dominant-baseline="middle">${escapeHtml(role)}</text>
-  </g>`;
-}
-
-function svgNodeBody(node: PuzzleNode, styles: ReturnType<typeof exportStyles>) {
-  const contentX = node.x + 12;
-  const contentWidth = node.width - 24;
-  const titleFont = exportFont(14, 700);
-  const noteFont = exportFont(11, 400);
-  const titleLines = wrapTextLinesForFont(node.title, contentWidth, titleFont, 2);
-  const noteY = node.y + 42 + titleLines.length * 17;
-  const footerTop = node.y + node.height - 35;
-  const availableNoteLines = Math.max(0, Math.floor((footerTop - noteY - 4) / 14));
-  const noteLines = availableNoteLines > 0
-    ? wrapTextLinesForFont(node.note, contentWidth, noteFont, availableNoteLines)
-    : [];
-
-  return `<g>
-    ${svgTextBlock(titleLines, contentX, node.y + 53, 17, styles.text, 14, 700, "start")}
-    ${svgTextBlock(noteLines, contentX, noteY + 11, 14, styles.textVariant, 11, 400, "start")}
-  </g>`;
-}
-
-function svgNodeFooter(
-  node: PuzzleNode,
-  incoming: number,
-  outgoing: number,
-  styles: ReturnType<typeof exportStyles>,
-) {
-  const y = node.y + node.height - 28;
-  const difficulty = typeof node.difficulty === "number"
-    ? `<text x="${node.x + node.width - 12}" y="${y}" text-anchor="end">${escapeHtml(`Difficulty ${node.difficulty}`)}</text>`
-    : "";
-
-  return `<g fill="${escapeAttribute(styles.textVariant)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="11" font-weight="500" dominant-baseline="middle">
-    <line x1="${node.x + 12}" y1="${node.y + node.height - 35}" x2="${node.x + node.width - 12}" y2="${node.y + node.height - 35}" stroke="${escapeAttribute(styles.outlineVariant)}" stroke-width="1" />
-    <text x="${node.x + 12}" y="${y}">${incoming} in</text>
-    <text x="${node.x + node.width / 2}" y="${y}" text-anchor="middle">${outgoing} out</text>
-    ${difficulty}
-  </g>`;
-}
-
-function svgTextBlock(
-  lines: string[],
-  x: number,
-  y: number,
-  lineHeight: number,
-  fill: string,
-  fontSize: number,
-  fontWeight: number,
-  textAnchor: "start" | "middle" | "end",
-) {
-  if (lines.length === 0) {
-    return "";
-  }
-
-  const tspans = lines
-    .map((line, index) => `<tspan x="${x}" y="${y + index * lineHeight}">${escapeHtml(line)}</tspan>`)
-    .join("");
-
-  return `<text fill="${escapeAttribute(fill)}" font-family="${escapeAttribute(EXPORT_FONT_FAMILY)}" font-size="${fontSize}" font-weight="${fontWeight}" text-anchor="${textAnchor}">${tspans}</text>`;
-}
-
-function exportStyles() {
-  return {
-    edge: cssVar("--edge-color"),
-    edgeLabelSurface: cssVar("--edge-label-surface"),
-    groupStrokeTint: 0.52,
-    groupSurfaceTint: document.documentElement.dataset.theme === "dark" ? 0.18 : 0.1,
-    grid: cssVar("--canvas-space-grid"),
-    outlineVariant: cssVar("--md-outline-variant"),
-    shadow: document.documentElement.dataset.theme === "dark" ? "rgba(0, 0, 0, 0.45)" : "rgba(25, 28, 29, 0.18)",
-    surface: cssVar("--md-surface"),
-    surfaceLowest: cssVar("--md-surface-container-lowest"),
-    swatchBorder: cssVar("--swatch-border"),
-    text: cssVar("--md-on-surface"),
-    textVariant: cssVar("--md-on-surface-variant"),
-    nodeSurfaceTint: parseCssPercent(cssVar("--node-surface-tint"), 0.12),
-  };
-}
-
-function cssVar(name: string) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-}
-
-function parseCssPercent(value: string, fallback: number) {
-  const parsed = Number.parseFloat(value);
-
-  if (!Number.isFinite(parsed)) {
-    return fallback;
-  }
-
-  return value.includes("%") ? parsed / 100 : parsed;
-}
-
-function mixCssColors(foreground: string, foregroundAmount: number, background: string) {
-  const fg = parseCssColor(foreground);
-  const bg = parseCssColor(background);
-  const amount = clamp(foregroundAmount, 0, 1);
-  const inverse = 1 - amount;
-
-  return `rgba(${Math.round(fg.r * amount + bg.r * inverse)}, ${Math.round(fg.g * amount + bg.g * inverse)}, ${Math.round(fg.b * amount + bg.b * inverse)}, ${round(fg.a * amount + bg.a * inverse)})`;
-}
-
-function parseCssColor(value: string) {
-  const color = value.trim();
-  const hex = color.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
-
-  if (hex) {
-    const raw = hex[1].length === 3 ? hex[1].replace(/./g, (part) => `${part}${part}`) : hex[1];
-
-    return {
-      r: Number.parseInt(raw.slice(0, 2), 16),
-      g: Number.parseInt(raw.slice(2, 4), 16),
-      b: Number.parseInt(raw.slice(4, 6), 16),
-      a: 1,
-    };
-  }
-
-  const rgb = color.match(/^rgba?\((.+)\)$/i);
-
-  if (rgb) {
-    const parts = rgb[1].split(/[\s,\/]+/).filter(Boolean);
-    const [red = "0", green = "0", blue = "0", alpha = "1"] = parts;
-
-    return {
-      r: parseCssColorChannel(red),
-      g: parseCssColorChannel(green),
-      b: parseCssColorChannel(blue),
-      a: clamp(Number.parseFloat(alpha), 0, 1),
-    };
-  }
-
-  return { r: 255, g: 255, b: 255, a: 1 };
-}
-
-function parseCssColorChannel(value: string) {
-  if (value.endsWith("%")) {
-    return clamp((Number.parseFloat(value) / 100) * 255, 0, 255);
-  }
-
-  return clamp(Number.parseFloat(value), 0, 255);
-}
-
-function exportFont(size: number, weight: number) {
-  return `${weight} ${size}px ${EXPORT_FONT_FAMILY}`;
-}
-
-function roundedRect(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, radius: number) {
-  const r = Math.min(radius, width / 2, height / 2);
-  context.beginPath();
-  context.moveTo(x + r, y);
-  context.lineTo(x + width - r, y);
-  context.quadraticCurveTo(x + width, y, x + width, y + r);
-  context.lineTo(x + width, y + height - r);
-  context.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
-  context.lineTo(x + r, y + height);
-  context.quadraticCurveTo(x, y + height, x, y + height - r);
-  context.lineTo(x, y + r);
-  context.quadraticCurveTo(x, y, x + r, y);
-  context.closePath();
-}
-
-function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number) {
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) {
-          reject(new Error("Unable to create export file."));
-          return;
-        }
-
-        resolve(blob);
-      },
-      type,
-      quality,
-    );
-  });
-}
-
-async function canvasToPdfBlob(raster: RasterExport) {
-  const jpegBlob = await canvasToBlob(raster.canvas, "image/jpeg", 0.98);
-  return singleImagePdfBlob(
-    new Uint8Array(await jpegBlob.arrayBuffer()),
-    raster.canvas.width,
-    raster.canvas.height,
-    raster.bounds.width,
-    raster.bounds.height,
-  );
-}
-
-function singleImagePdfBlob(
-  jpegBytes: Uint8Array,
-  imageWidth: number,
-  imageHeight: number,
-  logicalWidth: number,
-  logicalHeight: number,
-) {
-  const pageWidth = round(logicalWidth * 0.75);
-  const pageHeight = round(logicalHeight * 0.75);
-  const encoder = new TextEncoder();
-  const parts: Uint8Array[] = [];
-  const offsets: number[] = [0];
-  let byteLength = 0;
-
-  const pushBytes = (bytes: Uint8Array) => {
-    parts.push(bytes);
-    byteLength += bytes.length;
-  };
-  const pushAscii = (text: string) => pushBytes(encoder.encode(text));
-  const startObject = (id: number) => {
-    offsets[id] = byteLength;
-    pushAscii(`${id} 0 obj\n`);
-  };
-  const endObject = () => pushAscii("endobj\n");
-  const addObject = (id: number, body: string) => {
-    startObject(id);
-    pushAscii(body);
-    endObject();
-  };
-
-  pushAscii("%PDF-1.4\n");
-  addObject(1, "<< /Type /Catalog /Pages 2 0 R >>\n");
-  addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n");
-  addObject(
-    3,
-    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\n`,
-  );
-
-  startObject(4);
-  pushAscii(
-    `<< /Type /XObject /Subtype /Image /Width ${imageWidth} /Height ${imageHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`,
-  );
-  pushBytes(jpegBytes);
-  pushAscii("\nendstream\n");
-  endObject();
-
-  const content = `q\n${pageWidth} 0 0 ${pageHeight} 0 0 cm\n/Im0 Do\nQ\n`;
-  addObject(5, `<< /Length ${encoder.encode(content).length} >>\nstream\n${content}endstream\n`);
-
-  const xrefOffset = byteLength;
-  pushAscii("xref\n0 6\n0000000000 65535 f \n");
-
-  for (let id = 1; id <= 5; id += 1) {
-    pushAscii(`${String(offsets[id]).padStart(10, "0")} 00000 n \n`);
-  }
-
-  pushAscii(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
-
-  return new Blob(parts, { type: "application/pdf" });
-}
-
-function blobForExportFormat(format: ExportFormat) {
-  if (format === "svg") {
-    return renderGraphToSvgBlob();
-  }
-
-  const raster = renderGraphToCanvas();
-
-  if (format === "png") {
-    return canvasToBlob(raster.canvas, "image/png");
-  }
-
-  if (format === "jpg") {
-    return canvasToBlob(raster.canvas, "image/jpeg", 0.96);
-  }
-
-  return canvasToPdfBlob(raster);
-}
-
 function isTauriRuntime() {
   return isTauri();
-}
-
-function extensionForExportFormat(format: ExportFormat) {
-  return format;
-}
-
-function acceptedExtensionsForExportFormat(format: ExportFormat) {
-  return format === "jpg" ? ["jpg", "jpeg"] : [extensionForExportFormat(format)];
-}
-
-function filterForExportFormat(format: ExportFormat) {
-  if (format === "png") {
-    return { name: "PNG Image", extensions: ["png"] };
-  }
-
-  if (format === "jpg") {
-    return { name: "JPEG Image", extensions: ["jpg", "jpeg"] };
-  }
-
-  if (format === "svg") {
-    return { name: "SVG Vector Image", extensions: ["svg"] };
-  }
-
-  return { name: "PDF Document", extensions: ["pdf"] };
-}
-
-function ensureFileExtension(path: string, extension: string, acceptedExtensions = [extension]) {
-  const normalized = path.toLowerCase();
-
-  if (acceptedExtensions.some((candidate) => normalized.endsWith(`.${candidate.toLowerCase()}`))) {
-    return path;
-  }
-
-  return `${path}.${extension}`;
-}
-
-function filePathDisplayName(path: string) {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : path;
-}
-
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-function graphFilename(title: string, sourceName: string, extension: string) {
-  return `${graphFilenameBase(title, sourceName)}.${extension}`;
-}
-
-function graphFilenameBase(title: string, sourceName: string) {
-  const candidate = sourceName && sourceName !== "Unsaved graph" ? sourceName : title;
-  const withoutExtension = candidate
-    .replace(/\.depdoodle\.json$/i, "")
-    .replace(/\.depdoodle$/i, "")
-    .replace(/\.json$/i, "");
-  const sanitized = withoutExtension
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
-    .replace(/\s+/g, " ")
-    .replace(/^\.+|\.+$/g, "")
-    .trim();
-
-  return sanitized || "untitled-graph";
-}
-
-function isExportFormat(value: unknown): value is ExportFormat {
-  return value === "png" || value === "jpg" || value === "pdf" || value === "svg";
 }
 
 async function confirmAutoLayout() {
@@ -3593,12 +2107,11 @@ async function autoArrange() {
   layoutActionRunning = true;
   try {
     if (!(await confirmAutoLayout()) || (session !== documentSession || tabId !== activeGraphTabId)) return;
-    if (!(await initializeLayoutEngine()) || (session !== documentSession || tabId !== activeGraphTabId)) { render(); return; }
-    const revision = routingRevision;
+    const revision = router.revision;
     try {
       const portals = crossTabPortals(true);
       const layout = await computeRoutedLayout("auto");
-      if ((session !== documentSession || tabId !== activeGraphTabId) || revision !== routingRevision) return;
+      if ((session !== documentSession || tabId !== activeGraphTabId) || revision !== router.revision) return;
       withGraphEdit(() => {
         nodes = nodes.map(node => {
           const position = layout.nodes.get(node.id);
@@ -3632,17 +2145,17 @@ async function rerouteConnections() {
   const tabId = activeGraphTabId;
   layoutActionRunning = true;
   try {
+    const visibleIds = new Set(visibleEdges().map(edge => edge.id));
     const confirmed = isTauriRuntime()
       ? await ask(REROUTE_CONFIRM_MESSAGE, { title: "Reroute connections", kind: "warning", okLabel: "Reroute", cancelLabel: "Cancel" })
       : window.confirm(REROUTE_CONFIRM_MESSAGE);
     if (!confirmed || (session !== documentSession || tabId !== activeGraphTabId)) return;
-    if (!(await initializeLayoutEngine()) || (session !== documentSession || tabId !== activeGraphTabId)) { render(); return; }
-    const revision = routingRevision;
+    const revision = router.revision;
     try {
       const layout = await computeRoutedLayout("fixed");
-      if ((session !== documentSession || tabId !== activeGraphTabId) || revision !== routingRevision) return;
+      if ((session !== documentSession || tabId !== activeGraphTabId) || revision !== router.revision) return;
       withGraphEdit(() => {
-        acceptRoutedLayout(layout);
+        acceptRoutedLayout(layout, visibleIds);
         routingError = null;
         render();
       });
@@ -3654,19 +2167,26 @@ async function rerouteConnections() {
   } finally { layoutActionRunning = false; }
 }
 
-// Accepted geometry is document data, never a disposable render cache. This
-// makes reopen, export, undo and view changes reproduce the same waypoints.
-function acceptRoutedLayout(layout: RoutedLayout) {
-  routingRevision += 1;
-  routingContentRevision += 1;
+// Persist generated geometry for reopen/export without turning it into a
+// manual override. A later box edit invalidates these snapshots and reroutes.
+function acceptRoutedLayout(layout: RoutedLayout, scope?: Set<string>) {
+  router.invalidate();
   edges = edges.map(edge => {
+    if (scope && !scope.has(edge.id)) return edge;
     const route = layout.edges.get(edge.id);
     if (!route) return edge;
     const points = compactRoutePoints(pathPointsFromSvgPath(route.path));
     if (points.length < 2) return edge;
-    return { ...edge, manualRoute: points,
-      manualLabelPosition: nearestPolylinePosition({ x: route.labelX, y: route.labelY }, points) };
+    const { manualRoute: _manual, manualLabelPosition: _label, ...rest } = edge;
+    return { ...rest, automaticRoute: { points,
+      labelPosition: nearestPolylinePosition({ x: route.labelX, y: route.labelY }, points) } };
   });
+  if (scope && automaticRoutes) {
+    for (const edge of edges) {
+      const previous = automaticRoutes.edges.get(edge.id);
+      if (!scope.has(edge.id) && previous) layout.edges.set(edge.id, previous);
+    }
+  }
   automaticRoutes = layout;
   automaticRoutesDirty = false;
   resizeWorld(Math.max(world.width, layout.width), Math.max(world.height, layout.height));
@@ -3704,7 +2224,7 @@ function deleteSelection() {
       edges = edges.filter((edge) => edge.id !== edgeId);
       invalidateAutomaticRoutes();
       clearSelection();
-        render();
+      render();
     });
   }
 }
@@ -3800,6 +2320,7 @@ async function deleteGroupWithConfirmation(groupId: string) {
 }
 
 function deleteNodesById(nodeIds: Set<string>) {
+  clearSavedAutomaticRoutes();
   graphTabs = tabsWithActiveGraph().map(tab => ({ ...tab, references: tab.references.filter(reference =>
     !(tab.id === activeGraphTabId && nodeIds.has(reference.from)) &&
     !(reference.toTabId === activeGraphTabId && nodeIds.has(reference.toNodeId))) }));
@@ -3821,7 +2342,7 @@ function deleteNodesById(nodeIds: Set<string>) {
 }
 
 function render() {
-  if (simulationActive) completedNodeIds = dependencyModel().validCompleted(completedNodeIds);
+  refreshPlaythrough();
   renderAppMode();
 
   if (!currentGraph) {
@@ -3849,6 +2370,7 @@ function render() {
   renderInspector();
   renderExplorer();
   renderSimulation();
+  renderImpact();
   updateSaveStatus();
   ensureButtonTooltips();
   hydrateIcons();
@@ -3912,13 +2434,16 @@ function renderWelcome() {
         return;
       }
 
-      if (!(await confirmLeaveGraph())) return;
+      const session = documentSession;
+      if (!(await confirmLeaveGraph()) || session !== documentSession) return;
       if (isTauriRuntime() && recent.filePath) {
         try {
-          const document = normalizeProjectDocument(JSON.parse(await readTextFile(recent.filePath)));
+          const document = await readProjectFile(recent.filePath);
+          if (session !== documentSession) return;
           clearRecovery();
           openGraphDocument(document, recent.sourceName, true, recent.filePath);
         } catch {
+          if (session !== documentSession) return;
           window.alert("This file could not be opened. Locate it again, or recover an unsaved draft if one is available.");
           await openGraphFile(recent.filePath);
         }
@@ -3969,7 +2494,7 @@ function renderNodes(analysis: GraphAnalysis = analyzeGraph()) {
       const pending = node.id === pendingConnectionFrom ? " pending-connect" : "";
       const role = roots.has(node.id) ? "Root" : leaves.has(node.id) ? "Leaf" : "Linked";
       const difficultyMarkup =
-        typeof node.difficulty === "number" ? `<span>Difficulty ${node.difficulty}</span>` : "";
+        typeof node.difficulty === "number" ? `<span class="difficulty">Difficulty ${node.difficulty}</span>` : "";
 
       return `
         <article
@@ -4180,7 +2705,7 @@ function renderEdges(onlyIds?: Set<string>) {
 
       const selected = edge.id === selectedEdgeId ||
         (selectedNodeIds.has(edge.from) && selectedNodeIds.has(edge.to)) ? " selected" : "";
-      const flowing = available && completedNodeIds.has(edge.from) && available.has(edge.to);
+      const flowing = available && available.has(edge.to) && playthrough?.satisfied(edge);
       const simulation = !available ? "" : flowing ? " simulation-flowing"
         : completedNodeIds.has(edge.from) && completedNodeIds.has(edge.to) ? " simulation-traversed" : " simulation-blocked";
       const rawLabel = edge.label.trim();
@@ -4242,6 +2767,7 @@ function inspectNodes(ids: Iterable<string>, primaryId?: string) {
     renderEdges();
     renderInspector();
     renderExplorer();
+    if (skippedId) renderImpact();
     ensureButtonTooltips();
     hydrateIcons();
   }
@@ -4281,6 +2807,7 @@ function clearFocus() {
 }
 
 function focusOnNodes(ids: Iterable<string>, selectedId?: string) {
+  skippedId = null;
   const known = [...ids].filter(id => !!getNode(id));
   focusNodeIds = new Set(known);
   // A requested focus should remain visible even inside a hidden group.
@@ -4303,18 +2830,72 @@ function fitNodesToView(ids: string[]) {
   canvasScroll.scrollTop = Math.max(0, top * zoom - 40);
 }
 
+function visitResult(id: string, action: "node" | "impact" | "edge") {
+  const edge = action === "edge" ? getEdge(id) : null;
+  const ids = edge ? [edge.from, edge.to] : [id];
+  if (!ids.every(id => getNode(id))) return;
+  if (action === "impact") {
+    clearDiagnosticSelection();
+    skippedId = id;
+  }
+  focusNodeIds = null;
+  if (ids.some(isNodeHidden)) focusNodeIds = new Set([...visibleNodes().map(node => node.id), ...ids]);
+  activeCenterTab = "chart";
+  if (edge) selectOnlyEdge(edge.id);
+  else selectOnlyNode(id);
+  render();
+  revealNodesAtCurrentZoom(ids);
+  if (action === "impact") must<HTMLElement>("#impact-report").scrollIntoView?.({ block: "nearest" });
+}
+
+function renderImpact() {
+  const report = must<HTMLElement>("#impact-report");
+  const banner = must<HTMLElement>("#impact-banner");
+  const skipped = skippedId && getNode(skippedId);
+  report.hidden = banner.hidden = !skipped;
+  if (!skipped) {
+    if (report.childElementCount) {
+      document.querySelectorAll(".impact-source, .impact-blocked, .impact-alternative").forEach(box =>
+        box.classList.remove("impact-source", "impact-blocked", "impact-alternative"));
+      report.innerHTML = "";
+    }
+    skippedId = null;
+    return;
+  }
+  const impact = puzzleImpact(dependencyModel(), skipped.id);
+  const blocked = new Set(impact.blocked);
+  const alternatives = new Set(impact.alternatives);
+  document.querySelectorAll<HTMLElement>(".node, .pacing-bar").forEach(box => {
+    const id = box.dataset.nodeId!;
+    box.classList.toggle("impact-source", id === skipped.id);
+    box.classList.toggle("impact-blocked", blocked.has(id));
+    box.classList.toggle("impact-alternative", alternatives.has(id));
+  });
+  const links = (ids: string[]) => ids.map(id =>
+    `<button type="button" data-inspect="${escapeAttribute(id)}">${escapeHtml(getNode(id)!.title)}</button>`).join("");
+  const rewards = impact.blocked.filter(id => getNode(id)?.kind === "reward");
+  banner.querySelector("span")!.textContent = `Skip “${skipped.title}” · ${blocked.size} blocked`;
+  report.innerHTML = `<h3>Skip ${escapeHtml(skipped.title)}</h3>
+    <p>Structural preview before resource use. Your playthrough stays intact.</p>
+    <strong>${blocked.size} blocked · ${rewards.length} ${rewards.length === 1 ? "reward" : "rewards"}</strong>${links(impact.blocked)}
+    <strong>${alternatives.size} reachable by another route</strong>${links(impact.alternatives)}
+    <button type="button" data-end-impact>End preview</button>`;
+  report.querySelector("[data-end-impact]")!.addEventListener("click", () => { skippedId = null; render(); });
+}
+
 function renderExplorer() {
   const query = must<HTMLInputElement>("#node-search").value.trim().toLowerCase();
-  const matching = query ? nodes.filter(node => `${node.title} ${node.note} ${node.id}`.toLowerCase().includes(query)) : [];
-  must<HTMLElement>("#search-results").innerHTML = matching.slice(0, 50).map(node => `<button type="button" data-search-node="${escapeAttribute(node.id)}">${escapeHtml(node.title)}</button>`).join("")
-    + (query && !matching.length ? `<p>No puzzles found.</p>` : matching.length > 50 ? `<p>${matching.length - 50} more results. Refine your search.</p>` : "");
+  must<HTMLElement>("#search-results").innerHTML = searchProject(tabsWithActiveGraph(), activeGraphTabId, query);
+  document.querySelectorAll<HTMLButtonElement>("[data-study]").forEach(button => {
+    button.disabled = button.dataset.study === "tokens" ? !edges.length : !nodes.length;
+  });
   must<HTMLButtonElement>("#clear-focus").hidden = !focusNodeIds;
   must<HTMLElement>("#focus-banner").hidden = !focusNodeIds;
   must<HTMLElement>("#focus-count").textContent = focusNodeIds ? `Focused view: ${visibleNodes().length} of ${nodes.length} puzzles` : "";
 }
 
 function simulationAvailableNodes(): Set<string> | null {
-  return simulationActive ? new Set(dependencyModel().available(completedNodeIds)) : null;
+  return simulationActive ? availablePuzzles : null;
 }
 
 function simulationNodeClass(id: string, available: ReadonlySet<string> | null) {
@@ -4331,20 +2912,18 @@ function renderSimulation() {
   const panel = must<HTMLElement>("#simulation-panel");
   panel.hidden = !simulationActive;
   if (!simulationActive) return;
-  completedNodeIds = dependencyModel().validCompleted(completedNodeIds);
-  const available = dependencyModel().available(completedNodeIds);
+  const available = [...availablePuzzles];
   const blocked = nodes.length - completedNodeIds.size - available.length;
   panel.innerHTML = `<p role="status">${completedNodeIds.size} solved · ${available.length} available · ${blocked} blocked</p>
     <p class="field-help">Solve puzzles on the chart; use Undo to reopen them.</p>
     <div class="simulation-list">${available.map(id => `<button type="button" data-solve="${escapeAttribute(id)}">Solve: ${escapeHtml(getNode(id)?.title ?? id)}</button>`).join("")}</div>
-    ${!available.length && blocked ? `<p>No available puzzles. Check for circular locks.</p>` : ""}
+    ${!available.length && blocked ? `<p>No available puzzles. Check circular locks and spent tokens.</p>` : ""}
     <button type="button" id="reset-simulation">Reset playthrough</button>`;
 }
 
 function toggleCompleted(id: string) {
   if (completedNodeIds.has(id)) completedNodeIds.delete(id);
-  else if (dependencyModel().canSolve(id, completedNodeIds)) completedNodeIds.add(id);
-  completedNodeIds = dependencyModel().validCompleted(completedNodeIds);
+  else if (availablePuzzles.has(id)) completedNodeIds.add(id);
   render();
 }
 
@@ -4392,6 +2971,17 @@ function renderWidthBars(analysis: GraphAnalysis) {
 function graphDiagnostics(analysis: GraphAnalysis): GraphDiagnostic[] {
   const diagnostics: GraphDiagnostic[] = [];
   if (analysis.topology.hasCycle) diagnostics.push({ key: "cycle", message: "Cycle detected. Select to inspect the circular dependencies.", ids: [...dependencyModel().cycleNodes()] });
+  if (analysis.topology.unreachable.length) {
+    diagnostics.push({ key: "unreachable", message: "Unreachable puzzles · " + analysis.topology.unreachable.length,
+      ids: analysis.topology.unreachable.map(node => node.id) });
+  }
+  for (const token of tokenGroups(edges)) {
+    if (token.length < 2 || !token.some(edge => edge.consumesToken)) continue;
+    const first = token[0];
+    diagnostics.push({ key: "consumption:" + tokenKey(first),
+      message: "Possible dead end. Using “" + first.label + "” may lock another puzzle.",
+      ids: [first.from, ...token.map(edge => edge.to)] });
+  }
   if (!analysis.roots.length && nodes.length) diagnostics.push({ key: "no-roots", message: "No root nodes. The player may have no starting puzzle.", ids: nodes.map(node => node.id) });
   analysis.leaves.filter(node => node.kind !== "reward").forEach(node => diagnostics.push({ key: JSON.stringify(["leaf", node.id]), message: `Non-reward leaf: ${node.title}.`, ids: [node.id] }));
   analysis.topology.layers.forEach((layer, index) => {
@@ -4401,6 +2991,7 @@ function graphDiagnostics(analysis: GraphAnalysis): GraphDiagnostic[] {
     key: JSON.stringify(["narrative", issue.nodeId, issue.referenceId]),
     message: `${getNode(issue.nodeId)?.title}: ${issue.missing ? "missing" : "unguaranteed"} narrative reference to ${getNode(issue.referenceId)?.title ?? issue.referenceId}.`,
     ids: [issue.nodeId, ...(issue.missing ? [] : [issue.referenceId])],
+    example: issue.missing ? undefined : JSON.stringify([issue.nodeId, issue.referenceId]),
   }));
   if (routingError) diagnostics.push({ key: "routing", message: `Connection routing error: ${routingError}`, ids: [] });
   if (!analysis.bottlenecks.length && nodes.length > 3) diagnostics.push({ key: "no-closers", message: "No closers yet. Consider where branches intentionally collapse.", ids: [] });
@@ -4434,6 +3025,7 @@ function applyDiagnosticHighlights(root: ParentNode = document) {
 }
 
 function toggleDiagnostic(key: string) {
+  if (skippedId) { skippedId = null; render(); }
   const analysis = analyzeGraph();
   const diagnostics = graphDiagnostics(analysis);
   if (selectedDiagnosticKeys.has(key)) selectedDiagnosticKeys.delete(key);
@@ -4453,7 +3045,8 @@ function renderWarnings(analysis: GraphAnalysis) {
   reconcileDiagnosticSelection(diagnostics);
   const focusedKey = (document.activeElement as HTMLElement | null)?.dataset.diagnostic;
   warningsPanel.innerHTML = diagnostics.length ? diagnostics.map(item => item.ids.length
-    ? `<button class="warning-item diagnostic" data-diagnostic="${escapeAttribute(item.key)}" type="button" aria-pressed="${selectedDiagnosticKeys.has(item.key)}"><span class="diagnostic-indicator" aria-hidden="true"></span><span>${escapeHtml(item.message)}</span></button>`
+    ? `<button class="warning-item diagnostic" data-diagnostic="${escapeAttribute(item.key)}" type="button" aria-pressed="${selectedDiagnosticKeys.has(item.key)}"><span class="diagnostic-indicator" aria-hidden="true"></span><span>${escapeHtml(item.message)}</span></button>
+      ${item.example ? `<button class="example-link" type="button" data-example="${escapeAttribute(item.example)}">Show example playthrough</button>` : ""}`
     : `<p class="warning-item">${escapeHtml(item.message)}</p>`).join("")
     : `<p class="empty-state">No structural warnings in this chart.</p>`;
   warningsPanel.querySelectorAll<HTMLButtonElement>("[data-diagnostic]").forEach(button => {
@@ -4475,14 +3068,15 @@ function renderPacingView(analysis: GraphAnalysis) {
     return;
   }
 
-  const layerCount = Math.max(1, analysis.topology.layers.length);
+  const unresolved = analysis.topology.unreachable.length;
+  const layerCount = analysis.topology.layers.length + Number(unresolved > 0);
   const lanes = buildPacingLanes(analysis);
   const bars = buildPacingBars(analysis, lanes, layerCount);
   const barsByLane = new Map<string, PacingBar[]>(lanes.map(lane => [lane.id, []]));
   bars.forEach(bar => barsByLane.get(bar.laneId)?.push(bar));
-  const layerWidths = Array.from({ length: layerCount }, (_, index) => analysis.topology.layers[index]?.length ?? 0);
+  const layerWidths = Array.from({ length: analysis.topology.layers.length }, (_, index) => analysis.topology.layers[index]?.length ?? 0);
   const widestLayerWidth = maxOf(layerWidths, 0);
-  const widestLayer = layerWidths.indexOf(widestLayerWidth);
+  const widestLayer = Math.max(0, layerWidths.indexOf(widestLayerWidth));
   const criticalPath = criticalPathForAnalysis(analysis);
   const nonRewardLeaves = analysis.leaves.filter((node) => node.kind !== "reward");
   const rewardLeaves = analysis.leaves.filter((node) => node.kind === "reward");
@@ -4494,7 +3088,7 @@ function renderPacingView(analysis: GraphAnalysis) {
       <div class="pacing-stat">
         <span>Widest Layer</span>
         <strong>${widestLayerWidth}</strong>
-        <small>L${widestLayer + 1} ${escapeHtml(layerPressureLabel(widestLayerWidth))}</small>
+        <small>${widestLayerWidth ? `L${widestLayer + 1} ${escapeHtml(layerPressureLabel(widestLayerWidth))}` : "No available layer"}</small>
       </div>
       <div class="pacing-stat">
         <span>Closers</span>
@@ -4533,6 +3127,7 @@ function renderPacingView(analysis: GraphAnalysis) {
             `,
           )
           .join("")}
+        ${unresolved ? `<div class="pacing-layer-heading"><strong>Unreachable</strong><span>${unresolved} blocked</span></div>` : ""}
       </div>
       ${lanes
         .map((lane) => renderPacingLane(lane, barsByLane.get(lane.id) ?? [], layerCount, available))
@@ -4574,14 +3169,15 @@ function renderPacingLane(lane: PacingLane, bars: PacingBar[], layerCount: numbe
 
 function renderPacingBar(bar: PacingBar, available: ReadonlySet<string> | null) {
   const selected = (selectedNodeIds.has(bar.node.id) ? " selected" : "") + simulationNodeClass(bar.node.id, available);
-  const title = `${bar.node.title}: ${bar.role}. Layers ${bar.startLayer + 1}-${bar.endLayer + 1}. ${bar.incoming} in, ${bar.outgoing} out.`;
+  const range = bar.role === "Unreachable" ? "" : ` Layers ${bar.startLayer + 1}-${bar.endLayer + 1}.`;
+  const title = `${bar.node.title}: ${bar.role}.${range} ${bar.incoming} in, ${bar.outgoing} out.`;
   const difficulty = typeof bar.node.difficulty === "number" ? ` · D${bar.node.difficulty}` : "";
 
   return `
     <button
       class="pacing-bar node-${bar.node.kind}${selected}"
       type="button"
-      data-node-id="${escapeAttribute(bar.node.id)}"
+      data-node-id="${escapeAttribute(bar.node.id)}" data-detail="${escapeAttribute(title.slice(bar.node.title.length))}"
       title="${escapeAttribute(title)}"
       style="grid-column: ${bar.startLayer + 2} / ${bar.endLayer + 3}; grid-row: ${bar.track + 1}; --node-color: ${escapeAttribute(nodeColor(bar.node))};"
     >
@@ -4634,14 +3230,14 @@ function buildPacingBars(analysis: GraphAnalysis, lanes: PacingLane[], layerCoun
   for (const lane of lanes) {
     const laneBars = lane.nodes
       .map((node) => {
-        const startLayer = analysis.topology.layerByNode.get(node.id) ?? 0;
+        const startLayer = analysis.topology.layerByNode.get(node.id) ?? layerCount - 1;
         const childLayers = outgoingEdges(node.id)
           .map((edge) => analysis.topology.layerByNode.get(edge.to))
           .filter((layer): layer is number => typeof layer === "number");
         const endLayer =
           childLayers.length > 0
             ? Math.max(startLayer, maxOf(childLayers, startLayer))
-            : Math.max(startLayer, layerCount - 1);
+            : Math.max(startLayer, analysis.topology.layers.length - 1);
 
         return {
           node,
@@ -4651,7 +3247,7 @@ function buildPacingBars(analysis: GraphAnalysis, lanes: PacingLane[], layerCoun
           track: 0,
           incoming: incomingEdges(node.id).length,
           outgoing: outgoingEdges(node.id).length,
-          role: designRoleForNode(node),
+          role: analysis.topology.layerByNode.has(node.id) ? designRoleForNode(node) : "Unreachable",
         };
       })
       .sort((a, b) => a.startLayer - b.startLayer || a.endLayer - b.endLayer || compareNodesByPosition(a.node, b.node));
@@ -4704,110 +3300,7 @@ function designRoleForNode(node: PuzzleNode) {
 }
 
 function criticalPathForAnalysis(analysis: GraphAnalysis) {
-  if (analysis.topology.hasCycle) return [];
-  if (nodes.length === 0) {
-    return [];
-  }
-
-  const bestByNode = new Map<string, { length: number; parentId: string | null }>();
-
-  for (const node of analysis.topology.order) {
-    const bestParent = incomingEdges(node.id)
-      .map((edge) => ({
-        nodeId: edge.from,
-        length: bestByNode.get(edge.from)?.length ?? 0,
-      }))
-      .sort((a, b) => node.prerequisiteMode === "any" ? a.length - b.length : b.length - a.length)[0];
-
-    bestByNode.set(node.id, {
-      length: (bestParent?.length ?? 0) + 1,
-      parentId: bestParent?.nodeId ?? null,
-    });
-  }
-
-  const endNodeId = [...bestByNode.entries()].sort((a, b) => b[1].length - a[1].length)[0]?.[0];
-
-  if (!endNodeId) {
-    return [];
-  }
-
-  const path: PuzzleNode[] = [];
-  let cursor: string | null = endNodeId;
-
-  const visited = new Set<string>();
-  while (cursor && !visited.has(cursor)) {
-    visited.add(cursor);
-    const node = getNode(cursor);
-
-    if (node) {
-      path.unshift(node);
-    }
-
-    cursor = bestByNode.get(cursor)?.parentId ?? null;
-  }
-
-  return path;
-}
-
-function pacingNotes(
-  analysis: GraphAnalysis,
-  widestLayer: number,
-  criticalPath: PuzzleNode[],
-  nonRewardLeaves: PuzzleNode[],
-) {
-  const notes: string[] = [];
-
-  if (analysis.maxLayerWidth <= 1 && nodes.length > 2) {
-    notes.push("Mostly linear structure: one stuck puzzle can stop the player cold unless the intent is a tight sequence.");
-  } else if (analysis.maxLayerWidth > 5) {
-    notes.push(`Layer ${widestLayer} is broad: freedom is high, but dialogue, hints, state tracking, and QA combinations get expensive.`);
-  } else {
-    notes.push("Layer width is in a manageable range for parallel adventure-game work.");
-  }
-
-  if (analysis.bottlenecks.length > 0) {
-    notes.push("Closers are narrative resync points: they are good places to retire inventory, move acts, or safely reference prior events.");
-  } else if (nodes.length > 3) {
-    notes.push("No closers yet: the chart may need a milestone where parallel threads intentionally collapse.");
-  }
-
-  if (criticalPath.length > 4) {
-    notes.push(`Longest chain has ${criticalPath.length} steps: check whether that stretch offers enough side work while players are stuck.`);
-  }
-
-  if (nonRewardLeaves.length > 0) {
-    notes.push("Loose leaves should usually become rewards, optional content, or feed another puzzle.");
-  }
-
-  return notes;
-}
-
-function layerPressureLabel(width: number) {
-  if (width <= 1) {
-    return "linear";
-  }
-
-  if (width <= 3) {
-    return "focused";
-  }
-
-  if (width <= 5) {
-    return "broad";
-  }
-
-  return "heavy";
-}
-
-function criticalPathLabel(path: PuzzleNode[]) {
-  if (path.length === 0) {
-    return "none";
-  }
-
-  if (path.length === 1) {
-    return path[0].title;
-  }
-
-  return `${path[0].title} -> ${path[path.length - 1].title}`;
+  return criticalPath(analysis, dependencyModel());
 }
 
 function renderProjectHeading() {
@@ -4840,7 +3333,7 @@ function renderProjectInspector() {
     <div class="field-group"><label for="chart-description">Project description</label>
       <textarea id="chart-description" placeholder="What is this project about?">${escapeHtml(currentGraph?.description ?? "")}</textarea></div>
     <div class="relationship-list"><h3>Project file</h3>
-      <p>${escapeHtml(currentGraph?.sourceName === "Unsaved graph" ? "Unsaved project" : currentGraph?.sourceName ?? "")}</p>
+      <p id="project-file">${escapeHtml(currentGraph?.sourceName === "Unsaved graph" ? "Unsaved project" : currentGraph?.sourceName ?? "")}</p>
       <h3>Project contents</h3><p>${tabs.length} graph ${tabs.length === 1 ? "tab" : "tabs"}, ${tabs.reduce((sum, tab) => sum + tab.nodes.length, 0)} nodes</p></div>
   </div>`;
   for (const id of ["chart-title", "chart-description"]) bindGraphEditTransaction(must<HTMLElement>(`#${id}`));
@@ -4853,6 +3346,7 @@ function renderProjectInspector() {
 }
 
 function renderInspector() {
+  updateCopyActions();
   renderProjectHeading();
   const heading = must<HTMLElement>("#inspector-heading");
   if (inspectorMode === "project") {
@@ -4996,8 +3490,10 @@ function renderInspector() {
         <option value="any" ${selectedNode.prerequisiteMode === "any" ? "selected" : ""}>Any prerequisite (OR)</option></select>
       </div>
       <div class="focus-actions"><button type="button" id="focus-upstream">Focus prerequisites</button>
-        <button type="button" id="focus-downstream">Focus unlocks</button></div>
-      ${simulationActive ? `<button type="button" id="simulation-node-action" ${!completedNodeIds.has(selectedNode.id) && !dependencyModel().canSolve(selectedNode.id, completedNodeIds) ? "disabled" : ""}>${completedNodeIds.has(selectedNode.id) ? "Undo completion" : "Mark solved"}</button>` : ""}
+        <button type="button" id="focus-downstream">Focus unlocks</button>
+        <button type="button" id="what-if">What if skipped?</button></div>
+      ${playthrough ? explainLock(selectedNode.id, playthrough, id => getNode(id)?.title ?? id) : ""}
+      ${simulationActive ? `<button type="button" id="simulation-node-action" ${!completedNodeIds.has(selectedNode.id) && !availablePuzzles.has(selectedNode.id) ? "disabled" : ""}>${completedNodeIds.has(selectedNode.id) ? "Undo completion" : "Mark solved"}</button>` : ""}
       <div class="relationship-list">
         <h3>Prerequisites</h3>
         <p>${escapeHtml(prerequisites || "Available at chart start.")}</p>
@@ -5045,6 +3541,8 @@ function renderInspector() {
         </select>
       </div>
       <div class="relationship-list">
+        <label class="simulation-toggle"><input type="checkbox" id="consume-token" ${selectedEdge.consumesToken ? "checked" : ""} /> Consume on use</label>
+        <p class="field-help">Edges from this puzzle with the same token type and label share one copy. Unlabeled edges are independent.</p>
         <h3>From</h3>
         <p>${escapeHtml(getNode(selectedEdge.from)?.title ?? selectedEdge.from)}</p>
         <h3>To</h3>
@@ -5078,6 +3576,7 @@ function renderInspector() {
   bindGraphEditTransaction(description);
   name.addEventListener("input", () => {
     graphTabs = graphTabs.map(tab => tab.id === activeGraphTabId ? { ...tab, name: name.value.trim() || "Untitled tab" } : tab);
+    renderGraphTabs();
     noteGraphChanged();
   });
   description.addEventListener("input", () => {
@@ -5087,6 +3586,7 @@ function renderInspector() {
 }
 
 function bindNodeInspector(nodeId: string) {
+  must<HTMLElement>("#what-if").addEventListener("click", () => visitResult(nodeId, "impact"));
   must<HTMLButtonElement>("#add-cross-reference").addEventListener("click", () => {
     const value = must<HTMLSelectElement>("#cross-tab-target").value;
     if (!value) return;
@@ -5121,7 +3621,7 @@ function bindNodeInspector(nodeId: string) {
 
   titleInput.addEventListener("input", (event) => {
     updateNode(nodeId, { title: (event.target as HTMLInputElement).value });
-    refreshDerivedViews();
+    refreshNodeDetails(nodeId, "title");
   });
 
   kindSelect.addEventListener("change", (event) => {
@@ -5135,7 +3635,7 @@ function bindNodeInspector(nodeId: string) {
     const color = sanitizeColor((event.target as HTMLInputElement).value);
     updateNode(nodeId, { color });
     must<HTMLSpanElement>("#node-color-value").textContent = color.toUpperCase();
-    refreshDerivedViews();
+    refreshNodeDetails(nodeId, "color");
   });
 
   difficultyInput.addEventListener("input", (event) => {
@@ -5143,12 +3643,12 @@ function bindNodeInspector(nodeId: string) {
     const parsed = Number(value);
     const difficulty = value === "" || !Number.isFinite(parsed) ? undefined : clamp(parsed, 1, 5);
     updateNode(nodeId, { difficulty });
-    refreshDerivedViews();
+    refreshNodeDetails(nodeId, "difficulty");
   });
 
   noteInput.addEventListener("input", (event) => {
     updateNode(nodeId, { note: (event.target as HTMLTextAreaElement).value });
-    refreshDerivedViews();
+    refreshNodeDetails(nodeId, "note");
   });
 
   must<HTMLButtonElement>("#delete-selection").addEventListener("click", () => {
@@ -5164,7 +3664,16 @@ function bindEdgeInspector(edgeId: string) {
 
   labelInput.addEventListener("input", (event) => {
     updateEdge(edgeId, { label: (event.target as HTMLInputElement).value });
-      renderEdges();
+    if (simulationActive) {
+      refreshPlaythrough();
+      renderNodes();
+      renderGroups();
+      renderSimulation();
+      if (activeCenterTab === "pacing") renderPacingView(analyzeGraph());
+    }
+    renderEdges();
+    renderWarnings(analyzeGraph());
+    renderExplorer();
   });
 
   tokenSelect.addEventListener("change", (event) => {
@@ -5175,6 +3684,11 @@ function bindEdgeInspector(edgeId: string) {
       render();
     });
   });
+
+  must<HTMLInputElement>("#consume-token").addEventListener("change", event => withGraphEdit(() => {
+    updateEdge(edgeId, { consumesToken: (event.target as HTMLInputElement).checked || undefined });
+    render();
+  }));
 
   inspector.querySelector<HTMLButtonElement>("#reset-edge-route")?.addEventListener("click", async () => {
     const session = documentSession;
@@ -5203,7 +3717,7 @@ function bindGroupInspector(groupId: string) {
   nameInput.addEventListener("input", (event) => {
     updateGroup(groupId, { name: (event.target as HTMLInputElement).value });
     renderGroups();
-    refreshDerivedViews();
+    if (activeCenterTab === "pacing") renderPacingView(analyzeGraph());
   });
 
   colorInput.addEventListener("input", (event) => {
@@ -5211,7 +3725,7 @@ function bindGroupInspector(groupId: string) {
     updateGroup(groupId, { color });
     must<HTMLSpanElement>("#group-color-value").textContent = color.toUpperCase();
     renderGroups();
-    refreshDerivedViews();
+    if (activeCenterTab === "pacing") renderPacingView(analyzeGraph());
   });
 
   must<HTMLButtonElement>("#toggle-group-hidden").addEventListener("click", () => {
@@ -5313,19 +3827,6 @@ function nodesInRect(rect: Rect) {
     .map((node) => node.id);
 }
 
-function rectFromPoints(start: Point, end: Point): Rect {
-  return {
-    left: Math.min(start.x, end.x),
-    top: Math.min(start.y, end.y),
-    right: Math.max(start.x, end.x),
-    bottom: Math.max(start.y, end.y),
-  };
-}
-
-function rectsIntersect(a: Rect, b: Rect) {
-  return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
-}
-
 function handleGroupPointerDown(event: PointerEvent, groupId: string) {
   if (activeTool === "node") {
     const point = getCanvasPoint(event.clientX, event.clientY);
@@ -5371,6 +3872,7 @@ function handleGroupPointerDown(event: PointerEvent, groupId: string) {
   beginGraphEdit();
   groupDragState = {
     groupId,
+    originalEdges: edges,
     startPoint: point,
     originBounds: bounds,
     originPositions,
@@ -5395,7 +3897,7 @@ function handleGroupDragMove(event: PointerEvent) {
     x: targetLeft - groupDragState.originBounds.left,
     y: targetTop - groupDragState.originBounds.top,
   };
-  const delta = clampGroupDragDelta(desiredDelta, groupDragState.originPositions);
+  const delta = clampGroupDragDelta(world, desiredDelta, groupDragState.originPositions);
   const positionsByNodeId = new Map(
     groupDragState.originPositions.map((position) => [
       position.nodeId,
@@ -5417,6 +3919,7 @@ function handleGroupDragMove(event: PointerEvent) {
 }
 
 function finishGroupDrag() {
+  if (groupDragState) restoreRoutesForUnmovedNodes(groupDragState.originPositions, groupDragState.originalEdges);
   groupDragState = null;
   cancelScheduledEdgePreview();
   window.removeEventListener("pointermove", handleGroupDragMove);
@@ -5552,28 +4055,10 @@ function finishEdgeLabelDrag() {
   commitGraphEdit();
 }
 
-function nodeResizeCornerLabel(corner: NodeResizeCorner) {
-  return { nw: "top-left", ne: "top-right", sw: "bottom-left", se: "bottom-right" }[corner];
-}
-
-function resizedNodeBounds(origin: Pick<PuzzleNode, "x" | "y" | "width" | "height">,
-  corner: NodeResizeCorner, delta: Point) {
-  const snap = (value: number) => snapToGrid ? snapCoordinate(value) : value;
-  const right = origin.x + origin.width, bottom = origin.y + origin.height;
-  const west = corner.endsWith("w"), north = corner.startsWith("n");
-  // Clamp the dragged corner, keeping the diagonally opposite corner anchored.
-  const x = west && delta.x !== 0 ? clamp(snap(origin.x + delta.x), Math.max(0, right - MAX_NODE_WIDTH), right - MIN_NODE_WIDTH) : origin.x;
-  const y = north && delta.y !== 0 ? clamp(snap(origin.y + delta.y), Math.max(0, bottom - MAX_NODE_HEIGHT), bottom - MIN_NODE_HEIGHT) : origin.y;
-  return {
-    x, y,
-    width: west ? right - x : delta.x === 0 ? origin.width : clamp(snap(right + delta.x) - x, MIN_NODE_WIDTH, MAX_NODE_WIDTH),
-    height: north ? bottom - y : delta.y === 0 ? origin.height : clamp(snap(bottom + delta.y) - y, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT),
-  };
-}
-
 function applyNodeResize(nodeId: string, bounds: Pick<PuzzleNode, "x" | "y" | "width" | "height">) {
   const node = getNode(nodeId);
   if (!node || (node.x === bounds.x && node.y === bounds.y && node.width === bounds.width && node.height === bounds.height)) return;
+  clearSavedAutomaticRoutes();
   nodes = nodes.map(candidate => candidate.id === nodeId ? { ...candidate, ...bounds } : candidate);
   renderDraggedPositions(new Map([[nodeId, bounds]]));
   resizeWorld(Math.max(world.width, bounds.x + bounds.width + 220), Math.max(world.height, bounds.y + bounds.height + 220));
@@ -5588,7 +4073,7 @@ function beginNodeResize(event: PointerEvent, nodeId: string, corner: NodeResize
   event.preventDefault();
   commitGraphEdit();
   beginGraphEdit();
-  nodeResizeState = { nodeId, corner, pointerId: event.pointerId,
+  nodeResizeState = { nodeId, corner, pointerId: event.pointerId, originalEdges: edges,
     start: getCanvasPoint(event.clientX, event.clientY),
     origin: { x: node.x, y: node.y, width: node.width, height: node.height } };
   graphSpace.dataset.resizeCorner = corner;
@@ -5602,12 +4087,13 @@ function handleNodeResizeMove(event: PointerEvent) {
   if (!state || event.pointerId !== state.pointerId) return;
   event.preventDefault();
   const point = getCanvasPoint(event.clientX, event.clientY);
-  applyNodeResize(state.nodeId, resizedNodeBounds(state.origin, state.corner,
+  applyNodeResize(state.nodeId, resizedNodeBounds(snapToGrid, state.origin, state.corner,
     { x: point.x - state.start.x, y: point.y - state.start.y }));
 }
 
 function finishNodeResize(event?: PointerEvent) {
   if (!nodeResizeState || (event && event.pointerId !== nodeResizeState.pointerId)) return;
+  restoreRoutesForUnmovedNodes([{ nodeId: nodeResizeState.nodeId, ...nodeResizeState.origin }], nodeResizeState.originalEdges);
   nodeResizeState = null;
   delete graphSpace.dataset.resizeCorner;
   window.removeEventListener("pointermove", handleNodeResizeMove);
@@ -5634,7 +4120,7 @@ function handleNodeResizeKey(event: KeyboardEvent, nodeId: string, corner: NodeR
   const step = snapToGrid ? SNAP_GRID_SIZE : event.shiftKey ? 10 : 1;
   commitGraphEdit();
   withGraphEdit(() => {
-    applyNodeResize(nodeId, resizedNodeBounds(node, corner, { x: direction.x * step, y: direction.y * step }));
+    applyNodeResize(nodeId, resizedNodeBounds(snapToGrid, node, corner, { x: direction.x * step, y: direction.y * step }));
     render();
   });
   [...nodeLayer.querySelectorAll<HTMLElement>(".node")].find(element => element.dataset.nodeId === nodeId)
@@ -5642,6 +4128,8 @@ function handleNodeResizeKey(event: KeyboardEvent, nodeId: string, corner: NodeR
 }
 
 function handleNodePointerDown(event: PointerEvent, nodeId: string) {
+  if (event.button !== 0) return;
+  event.preventDefault();
   if (activeTool === "connect") {
     if (!pendingConnectionFrom) {
       selectOnlyNode(nodeId);
@@ -5692,6 +4180,7 @@ function handleNodePointerDown(event: PointerEvent, nodeId: string) {
 
   dragState = {
     primaryNodeId: nodeId,
+    originalEdges: edges,
     nodeIds: originPositions.map((position) => position.nodeId),
     startPoint: point,
     originPositions,
@@ -5721,7 +4210,7 @@ function handleDragMove(event: PointerEvent) {
     x: primaryPosition.x - primaryOrigin.x,
     y: primaryPosition.y - primaryOrigin.y,
   };
-  const delta = clampGroupDragDelta(desiredDelta, dragState.originPositions);
+  const delta = clampGroupDragDelta(world, desiredDelta, dragState.originPositions);
   const positionsByNodeId = new Map(
     dragState.originPositions.map((position) => [
       position.nodeId,
@@ -5743,6 +4232,7 @@ function handleDragMove(event: PointerEvent) {
 }
 
 function finishDrag() {
+  if (dragState) restoreRoutesForUnmovedNodes(dragState.originPositions, dragState.originalEdges);
   dragState = null;
   cancelScheduledEdgePreview();
   window.removeEventListener("pointermove", handleDragMove);
@@ -5751,14 +4241,22 @@ function finishDrag() {
 }
 
 function updateNode(nodeId: string, patch: Partial<PuzzleNode>) {
-  if (["x", "y", "width", "height"].some(key => key in patch)) invalidateAutomaticRoutes();
+  if (["x", "y", "width", "height"].some(key => key in patch)) {
+    clearSavedAutomaticRoutes();
+    invalidateAutomaticRoutes();
+  }
   nodes = nodes.map((node) => (node.id === nodeId ? { ...node, ...patch } : node));
   noteGraphChanged();
 }
 
 function updateEdge(edgeId: string, patch: Partial<DependencyEdge>) {
   if (["from", "to", "label", "manualRoute"].some(key => key in patch)) invalidateAutomaticRoutes();
-  edges = edges.map((edge) => (edge.id === edgeId ? { ...edge, ...patch } : edge));
+  edges = edges.map(edge => {
+    if (edge.id !== edgeId) return edge;
+    const updated = { ...edge, ...patch };
+    if ("manualRoute" in patch || "from" in patch || "to" in patch) delete updated.automaticRoute;
+    return updated;
+  });
   noteGraphChanged();
 }
 
@@ -5860,11 +4358,25 @@ function groupBounds(group: PuzzleGroup): Rect | null {
   };
 }
 
-
 function invalidateAutomaticRoutes(positionsOnly = false) {
   automaticRoutesDirty = true;
-  routingRevision += 1;
-  if (!positionsOnly) routingContentRevision += 1;
+  router.invalidate(positionsOnly);
+}
+
+function clearSavedAutomaticRoutes() {
+  if (!edges.some(edge => edge.automaticRoute)) return;
+  edges = edges.map(edge => {
+    if (!edge.automaticRoute) return edge;
+    const { automaticRoute: _saved, ...rest } = edge;
+    return rest;
+  });
+}
+
+function restoreRoutesForUnmovedNodes(origins: Array<{ nodeId: string; x: number; y: number; width: number; height: number }>, originalEdges: DependencyEdge[]) {
+  if (origins.every(origin => {
+    const node = getNode(origin.nodeId);
+    return node && node.x === origin.x && node.y === origin.y && node.width === origin.width && node.height === origin.height;
+  })) edges = originalEdges;
 }
 
 function routingDragActive() {
@@ -5878,58 +4390,35 @@ function refreshAutomaticRoutesIfNeeded() {
 }
 
 async function ensureAutomaticRouting(): Promise<void> {
-  if (automaticRoutingPromise) return automaticRoutingPromise;
-  if (!currentGraph || !automaticRoutesDirty || routingDragActive()) return;
-  automaticRoutingPromise = (async () => {
-    while (currentGraph && automaticRoutesDirty && !routingDragActive()) {
-      if (!edges.some(edge => !edge.manualRoute) && !crossTabPortals(true).length) { automaticRoutesDirty = false; break; }
-      const session = documentSession;
-      const revision = routingRevision;
-      const contentRevision = routingContentRevision;
-      const engine = await initializeLayoutEngine();
-      if (!engine) { automaticRoutesDirty = false; break; }
-      if (session !== documentSession || revision !== routingRevision) continue;
+  const ready = () => !!currentGraph && automaticRoutesDirty && !routingDragActive();
+  if (!ready()) return;
+  if (!edges.some(edge => !edge.manualRoute && !edge.automaticRoute) && !crossTabPortals(true).length) {
+    automaticRoutesDirty = false;
+    return;
+  }
+  return router.ensure({
+    ready,
+    dragging: () => !!(dragState || nodeResizeState || groupDragState || referenceDragState?.moved),
+    compute(engine) {
       const portals = crossTabPortals(true);
-      const inputNodes = [...nodes.map(node => ({ ...node })), ...portals.map(portal => portal.node)];
-      const inputEdges = [...edges.map(edge => ({ ...edge })), ...portals.map(portal => portal.edge)];
-      try {
-        const geometry = await engine.layout(inputNodes, inputEdges, "fixed");
-        // Coalesce pointer movements into one in-flight calculation. A result
-        // for an earlier position can refresh the live preview while the next
-        // position is calculated, but never crosses a file or content change.
-        if (session !== documentSession || contentRevision !== routingContentRevision) continue;
-        if (revision !== routingRevision && !dragState && !nodeResizeState && !groupDragState && !referenceDragState?.moved) continue;
-        automaticRoutes = decorateRoutedLayout(geometry);
-        routingError = null;
-        automaticRoutesDirty = revision !== routingRevision;
-        resizeWorld(Math.max(world.width, automaticRoutes.width), Math.max(world.height, automaticRoutes.height));
-      } catch (error) {
-        if (session !== documentSession || revision !== routingRevision) continue;
-        routingError = error instanceof Error ? error.message : "Unable to route connections.";
-        automaticRoutesDirty = false;
-      }
+      return engine.layout([...nodes, ...portals.map(portal => portal.node)],
+        [...edges, ...portals.map(portal => portal.edge)], "fixed");
+    },
+    apply(geometry, stale) {
+      automaticRoutes = decorateRoutedLayout(geometry, getEdge);
+      automaticRoutesDirty = stale;
+      routingError = null;
+      resizeWorld(Math.max(world.width, automaticRoutes.width), Math.max(world.height, automaticRoutes.height));
       renderEdges();
       renderGroups();
       renderWarnings(analyzeGraph());
-    }
-  })();
-  try { await automaticRoutingPromise; }
-  finally { automaticRoutingPromise = null; }
-}
-
-async function initializeLayoutEngine(): Promise<D2LayoutEngine | null> {
-  if (layoutEngine) return layoutEngine;
-  if (layoutEngineLoadPromise) return layoutEngineLoadPromise;
-  layoutEngineLoadPromise = (async () => {
-    try {
-      layoutEngine = await loadLayoutEngine();
-      return layoutEngine;
-    } catch (error) {
-      routingError = error instanceof Error ? error.message : "Unable to load the connection router.";
-      return null;
-    } finally { layoutEngineLoadPromise = null; }
-  })();
-  return layoutEngineLoadPromise;
+    },
+    failed(message) {
+      routingError = message;
+      automaticRoutesDirty = false;
+      renderWarnings(analyzeGraph());
+    },
+  });
 }
 
 // Paint port-preserving feedback immediately, then replace it with a D2 result
@@ -5946,14 +4435,12 @@ function scheduleEdgePreview() {
 }
 
 function applyDraggedPositions(positions: Map<string, Point>) {
-  let moved = false;
-  nodes = nodes.map(node => {
-    const position = positions.get(node.id);
-    if (!position || (node.x === position.x && node.y === position.y)) return node;
-    moved = true;
-    return { ...node, ...position };
-  });
-  return moved;
+  const moved = moveSelection(nodes, edges, positions);
+  if (!moved) return false;
+  nodes = moved.nodes;
+  edges = moved.edges;
+  clearSavedAutomaticRoutes();
+  return true;
 }
 
 function renderDraggedPositions(positions: Map<string, Point>) {
@@ -5982,188 +4469,33 @@ function cancelScheduledEdgePreview() {
   }
 }
 
-function measureEdgeLabel(label: string) {
-  if (!edgeLabelMeasureContext) {
-    edgeLabelMeasureContext = document.createElement("canvas").getContext("2d");
-  }
-
-  const fallbackWidth = label.length * 7.2;
-  let textWidth = fallbackWidth;
-
-  if (edgeLabelMeasureContext) {
-    edgeLabelMeasureContext.font =
-      '12px Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    textWidth = edgeLabelMeasureContext.measureText(label).width;
-  }
-
-  return {
-    width: clamp(Math.ceil(textWidth + EDGE_LABEL_HORIZONTAL_PADDING), EDGE_LABEL_MIN_WIDTH, EDGE_LABEL_MAX_WIDTH),
-    height: EDGE_LABEL_HEIGHT,
-  };
-}
-
 async function computeRoutedLayout(mode: LayoutMode): Promise<RoutedLayout> {
-  if (!layoutEngine) throw new Error("The connection router is not loaded.");
   const portals = crossTabPortals(true);
-  const geometry = await layoutEngine.layout([...nodes.map(node => ({ ...node })), ...portals.map(portal => portal.node)],
-    [...edges.map(edge => ({ ...edge })), ...portals.map(portal => portal.edge)], mode);
-  const layout = decorateRoutedLayout(geometry);
+  const inputNodes = [...nodes, ...portals.map(portal => portal.node)];
+  const inputEdges = [...edges, ...portals.map(portal => portal.edge)];
+  const layoutEngine = await router.engine();
+  const geometry = await layoutEngine.layout(inputNodes, inputEdges, mode);
+  const layout = decorateRoutedLayout(geometry, getEdge);
   if (mode === "fixed") return layout;
   const left = minOf([...layout.nodes.values()].map(node => node.x), 0);
   const top = minOf([...layout.nodes.values()].map(node => node.y), 0);
-  return translateRoutedLayout(layout, { x: 64 - left, y: 64 - top });
+  return translateRoutedLayout(getEdge, layout, { x: 64 - left, y: 64 - top });
 }
 
-function decorateRoutedLayout(geometry: LayoutGeometry): RoutedLayout {
-  const parsedNodes = new Map<string, RoutedNodeLayout>();
-  const parsedEdges = new Map<string, RoutedEdgeLayout>();
-  const edgeGeometries: Array<{ edgeId: string; pathPoints: Point[]; arrowPoints: Point[]; labelPoint: Point }> = [];
-  geometry.nodes.forEach(node => parsedNodes.set(node.id, {
-    ...node, center: { x: node.x + node.width / 2, y: node.y + node.height / 2 },
-  }));
-  geometry.edges.forEach((points, edgeId) => {
-    const pathPoints = compactRoutePoints(points);
-    edgeGeometries.push({ edgeId, pathPoints, arrowPoints: arrowForRoute(pathPoints), labelPoint: pointAtPolylinePosition(pathPoints, 0.5) });
-  });
-  const nodeObstacles = new RectangleIndex<{ rect: Rect }>();
-  parsedNodes.forEach(node => nodeObstacles.add({ rect: inflateRect({ left: node.x, top: node.y, right: node.x + node.width, bottom: node.y + node.height }, 10) }));
-  const labelObstacles = new RectangleIndex<{ rect: Rect }>();
-  const obstacleIndex = new RectangleIndex<{ edgeId: string; rect: Rect }>();
-  edgeGeometries.forEach(geometry => edgePathObstacleRects(geometry.pathPoints).forEach(rect => obstacleIndex.add({ edgeId: geometry.edgeId, rect })));
-  for (const geometry of edgeGeometries) {
-    const source = getEdge(geometry.edgeId);
-    const hasLabel = !!source?.label.trim();
-    const bounds = inflateRect({ left: minOf(geometry.pathPoints.map(p => p.x), 0), top: minOf(geometry.pathPoints.map(p => p.y), 0),
-      right: maxOf(geometry.pathPoints.map(p => p.x), 0), bottom: maxOf(geometry.pathPoints.map(p => p.y), 0) }, EDGE_LABEL_MAX_WIDTH);
-    const otherEdgeObstacleRects = hasLabel ? obstacleIndex.query(bounds).filter(item => item.edgeId !== geometry.edgeId).map(item => item.rect) : [];
-    const labelPoint = fitLabelPoint(
-      geometry.edgeId,
-      geometry.labelPoint,
-      geometry.pathPoints,
-      hasLabel ? nodeObstacles.query(bounds).map(item => item.rect) : [],
-      otherEdgeObstacleRects,
-      hasLabel ? labelObstacles.query(bounds).map(item => item.rect) : [],
-    );
-    const sourceEdge = edges.find((edge) => edge.id === geometry.edgeId);
-    const label = sourceEdge?.label.trim() ?? "";
-
-    if (label) {
-      labelObstacles.add({ rect: inflateRect(labelRect(labelPoint, measureEdgeLabel(label)), EDGE_LABEL_CLEARANCE) });
-    }
-
-    parsedEdges.set(geometry.edgeId, {
-      path: orthogonalPath(geometry.pathPoints),
-      arrowPoints: geometry.arrowPoints,
-      labelX: labelPoint.x,
-      labelY: labelPoint.y,
-    });
+function savedAutomaticLayout(): RoutedLayout | null {
+  const saved = edges.filter(edge => !edge.manualRoute && edge.automaticRoute);
+  if (!saved.length) return null;
+  const layout = decorateRoutedLayout({
+    nodes: new Map(nodes.map(node => [node.id, { ...node }])),
+    edges: new Map(saved.map(edge => [edge.id, edge.automaticRoute!.points])),
+  }, getEdge);
+  for (const edge of saved) {
+    const route = layout.edges.get(edge.id)!;
+    const label = pointAtPolylinePosition(edge.automaticRoute!.points, edge.automaticRoute!.labelPosition);
+    route.labelX = label.x;
+    route.labelY = label.y;
   }
-
-  return {
-    ...measureWorldSize(parsedNodes, parsedEdges),
-    nodes: parsedNodes,
-    edges: parsedEdges,
-  };
-}
-
-function fitLabelPoint(
-  edgeId: string,
-  defaultPoint: Point,
-  pathPoints: Point[],
-  nodeRects: Rect[],
-  edgeObstacleRects: Rect[],
-  placedLabelRects: Rect[],
-) {
-  const sourceEdge = edges.find((edge) => edge.id === edgeId);
-  const label = sourceEdge?.label.trim() ?? "";
-  const labelMetrics = measureEdgeLabel(label);
-
-  if (!label) {
-    return defaultPoint;
-  }
-
-  const pathCandidates = labelPathCandidates(pathPoints);
-  const anchorPoint = midpoint(pathCandidates);
-
-  return labelCandidates(defaultPoint, pathCandidates)
-    .map((point) => ({
-      point,
-      score: labelPlacementScore(
-        point,
-        labelMetrics,
-        anchorPoint,
-        pathCandidates,
-        nodeRects,
-        edgeObstacleRects,
-        placedLabelRects,
-      ),
-      distance: distanceBetween(point, anchorPoint),
-    }))
-    .sort((a, b) => a.score - b.score || a.distance - b.distance)[0]?.point ?? defaultPoint;
-}
-
-function labelPathCandidates(pathPoints: Point[]) {
-  const candidates = [midpoint(pathPoints)];
-
-  for (let index = 1; index + 2 < pathPoints.length; index += 3) {
-    const start = pathPoints[index - 1];
-    const controlA = pathPoints[index];
-    const controlB = pathPoints[index + 1];
-    const end = pathPoints[index + 2];
-
-    for (const t of [0.18, 0.32, 0.5, 0.68, 0.82]) {
-      candidates.push(cubicPoint(start, controlA, controlB, end, t));
-    }
-  }
-
-  return uniquePoints(candidates);
-}
-
-function labelCandidates(defaultPoint: Point, pathCandidates: Point[]) {
-  return uniquePoints([defaultPoint, ...pathCandidates]);
-}
-
-function labelPlacementScore(
-  point: Point,
-  metrics: { width: number; height: number },
-  anchorPoint: Point,
-  pathCandidates: Point[],
-  nodeRects: Rect[],
-  edgeObstacleRects: Rect[],
-  placedLabelRects: Rect[],
-) {
-  const rect = labelRect(point, metrics);
-  const inflatedRect = inflateRect(rect, EDGE_LABEL_CLEARANCE);
-  const routeDistance = nearestPointDistance(point, pathCandidates);
-  const nodeOverlap = nodeRects.reduce((sum, nodeRect) => sum + intersectionArea(inflatedRect, nodeRect), 0);
-  const labelOverlap = placedLabelRects.reduce((sum, labelObstacle) => sum + intersectionArea(inflatedRect, labelObstacle), 0);
-  const edgeOverlap = edgeObstacleRects.reduce((sum, edgeRect) => sum + intersectionArea(rect, edgeRect), 0);
-
-  return (
-    nodeOverlap * 80 +
-    labelOverlap * 50 +
-    edgeOverlap * 8 +
-    routeDistance * 400 +
-    distanceBetween(point, anchorPoint) * 0.8
-  );
-}
-
-function edgePathObstacleRects(pathPoints: Point[]) {
-  const rects: Rect[] = [];
-
-  for (let index = 0; index < pathPoints.length - 1; index += 1) {
-    const start = pathPoints[index];
-    const end = pathPoints[index + 1];
-
-    rects.push({
-      left: Math.min(start.x, end.x) - EDGE_ROUTE_CLEARANCE,
-      top: Math.min(start.y, end.y) - EDGE_ROUTE_CLEARANCE,
-      right: Math.max(start.x, end.x) + EDGE_ROUTE_CLEARANCE,
-      bottom: Math.max(start.y, end.y) + EDGE_ROUTE_CLEARANCE,
-    });
-  }
-
-  return rects;
+  return layout;
 }
 
 function edgeLabelAttachmentReport() {
@@ -6199,94 +4531,57 @@ function edgeLabelAttachmentReport() {
     });
 }
 
-function labelRect(point: Point, metrics: { width: number; height: number }): Rect {
-  return {
-    left: point.x - metrics.width / 2,
-    top: point.y - metrics.height / 2,
-    right: point.x + metrics.width / 2,
-    bottom: point.y + metrics.height / 2,
-  };
+function canvasEditGestureActive() {
+  return !!(dragState || nodeResizeState || groupDragState || selectionBoxState ||
+    edgeRouteDragState || edgeLabelDragState || referenceDragState);
 }
 
-function inflateRect(rect: Rect, amount: number): Rect {
-  return {
-    left: rect.left - amount,
-    top: rect.top - amount,
-    right: rect.right + amount,
-    bottom: rect.bottom + amount,
-  };
+function beginCanvasPan(event: PointerEvent) {
+  if (event.button !== 2 && !canvasPanState) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (event.button !== 2 || canvasPanState || canvasEditGestureActive()) return;
+  canvasPanState = { nodeId: (event.target as Element).closest<HTMLElement>(".node")?.dataset.nodeId, pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY },
+    scrollLeft: canvasScroll.scrollLeft, scrollTop: canvasScroll.scrollTop };
+  canvasScroll.classList.add("is-panning");
+  nodeGhostPosition = null;
+  renderNodeGhost();
+  // Capture keeps panning reliable if the pointer leaves the canvas/window.
+  try { canvasScroll.setPointerCapture(event.pointerId); } catch { /* Synthetic events have no active pointer. */ }
+  window.addEventListener("pointermove", handleCanvasPanMove, { capture: true });
+  window.addEventListener("pointerup", finishCanvasPan, { capture: true });
+  window.addEventListener("pointercancel", finishCanvasPan, { capture: true });
+  canvasScroll.addEventListener("lostpointercapture", finishCanvasPan);
 }
 
-function intersectionArea(a: Rect, b: Rect) {
-  const width = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-  const height = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-
-  return width * height;
+function handleCanvasPanMove(event: PointerEvent) {
+  const state = canvasPanState;
+  if (!state || event.pointerId !== state.pointerId) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (Math.hypot(event.clientX - state.start.x, event.clientY - state.start.y) > 4) state.nodeId = undefined;
+  // Client coordinates are already screen pixels; do not scale this delta by zoom.
+  canvasScroll.scrollLeft = Math.max(0, state.scrollLeft + state.start.x - event.clientX);
+  canvasScroll.scrollTop = Math.max(0, state.scrollTop + state.start.y - event.clientY);
 }
 
-function translateRoutedLayout(layout: RoutedLayout, offset: Point): RoutedLayout {
-  const translatedNodes = new Map<string, RoutedNodeLayout>();
-  const translatedEdges = new Map<string, RoutedEdgeLayout>();
-
-  for (const [nodeId, node] of layout.nodes) {
-    translatedNodes.set(nodeId, {
-      ...node,
-      center: translatePoint(node.center, offset),
-      x: node.x + offset.x,
-      y: node.y + offset.y,
-    });
+function finishCanvasPan(event?: PointerEvent) {
+  const state = canvasPanState;
+  if (!state || (event && event.pointerId !== state.pointerId)) return;
+  event?.preventDefault();
+  event?.stopImmediatePropagation();
+  canvasPanState = null;
+  canvasScroll.classList.remove("is-panning");
+  window.removeEventListener("pointermove", handleCanvasPanMove, true);
+  window.removeEventListener("pointerup", finishCanvasPan, true);
+  window.removeEventListener("pointercancel", finishCanvasPan, true);
+  canvasScroll.removeEventListener("lostpointercapture", finishCanvasPan);
+  if (canvasScroll.hasPointerCapture?.(state.pointerId)) canvasScroll.releasePointerCapture(state.pointerId);
+  if (event?.type === "pointerup" && state.nodeId && Math.hypot(event.clientX - state.start.x, event.clientY - state.start.y) <= 4) {
+    const id = state.nodeId;
+    const panel = showPanel(getNode(id)?.title ?? "Puzzle", '<button class="report-row" type="button">What if the player never solves this?</button>');
+    panel.querySelector(".report-row")!.addEventListener("click", () => { panel.close(); visitResult(id, "impact"); });
   }
-
-  for (const [edgeId, edge] of layout.edges) {
-    translatedEdges.set(edgeId, {
-      path: translatePath(edge.path, offset),
-      arrowPoints: edge.arrowPoints.map((point) => translatePoint(point, offset)),
-      labelX: edge.labelX + offset.x,
-      labelY: edge.labelY + offset.y,
-    });
-  }
-
-  const measured = measureWorldSize(translatedNodes, translatedEdges);
-  return {
-    width: measured.width,
-    height: measured.height,
-    nodes: translatedNodes,
-    edges: translatedEdges,
-  };
-}
-
-function measureWorldSize(
-  layoutNodes: Map<string, RoutedNodeLayout>,
-  layoutEdges: Map<string, RoutedEdgeLayout>,
-) {
-  const xs: number[] = [1680];
-  const ys: number[] = [1040];
-
-  nodes.forEach((node) => {
-    xs.push(node.x + node.width + 220);
-    ys.push(node.y + node.height + 220);
-  });
-
-  layoutNodes.forEach((node) => {
-    xs.push(node.x + node.width + 220);
-    ys.push(node.y + node.height + 220);
-  });
-
-  layoutEdges.forEach((edge, edgeId) => {
-    edge.arrowPoints.forEach((point) => {
-      xs.push(point.x + 220);
-      ys.push(point.y + 220);
-    });
-    const sourceEdge = edges.find((candidate) => candidate.id === edgeId);
-    const labelMetrics = measureEdgeLabel(sourceEdge?.label ?? "");
-    xs.push(edge.labelX + labelMetrics.width / 2 + 220);
-    ys.push(edge.labelY + labelMetrics.height / 2 + 220);
-  });
-
-  return {
-    width: Math.ceil(maxOf(xs, EMPTY_GRAPH_WORLD.width)),
-    height: Math.ceil(maxOf(ys, EMPTY_GRAPH_WORLD.height)),
-  };
 }
 
 function setZoom(nextZoom: number, anchor?: { clientX: number; clientY: number }) {
@@ -6353,128 +4648,8 @@ function resizeWorld(width: number, height: number) {
   edgeLayer.setAttribute("viewBox", `0 0 ${world.width} ${world.height}`);
 }
 
-function midpoint(points: Point[]): Point {
-  return points[Math.floor(points.length / 2)] ?? { x: 0, y: 0 };
-}
-
-function cubicPoint(start: Point, controlA: Point, controlB: Point, end: Point, t: number): Point {
-  const inverse = 1 - t;
-
-  return {
-    x:
-      inverse ** 3 * start.x +
-      3 * inverse ** 2 * t * controlA.x +
-      3 * inverse * t ** 2 * controlB.x +
-      t ** 3 * end.x,
-    y:
-      inverse ** 3 * start.y +
-      3 * inverse ** 2 * t * controlA.y +
-      3 * inverse * t ** 2 * controlB.y +
-      t ** 3 * end.y,
-  };
-}
-
-function uniquePoints(points: Point[]) {
-  const seen = new Set<string>();
-
-  return points.filter((point) => {
-    const key = `${round(point.x)},${round(point.y)}`;
-
-    if (seen.has(key)) {
-      return false;
-    }
-
-    seen.add(key);
-    return true;
-  });
-}
-
-function distanceBetween(a: Point, b: Point) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
-function nearestPointDistance(point: Point, candidates: Point[]) {
-  if (candidates.length === 0) {
-    return Number.POSITIVE_INFINITY;
-  }
-
-  return minOf(candidates.map((candidate) => distanceBetween(point, candidate)), Number.POSITIVE_INFINITY);
-}
-
-function orthogonalPath(points: Point[]) {
-  if (points.length === 0) {
-    return "";
-  }
-
-  const routePoints = points.filter((point, index) => {
-    const previous = points[index - 1];
-
-    return !previous || distanceBetween(previous, point) > 0.1;
-  });
-  const commands = [`M ${round(routePoints[0].x)} ${round(routePoints[0].y)}`];
-
-  for (const point of routePoints.slice(1)) {
-    commands.push(`L ${round(point.x)} ${round(point.y)}`);
-  }
-
-  return commands.join(" ");
-}
-
-function translatePoint(point: Point, offset: Point): Point {
-  return {
-    x: point.x + offset.x,
-    y: point.y + offset.y,
-  };
-}
-
-function translatePath(path: string, offset: Point) {
-  return path.replace(/(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)/g, (_, x: string, y: string) => {
-    return `${round(Number(x) + offset.x)} ${round(Number(y) + offset.y)}`;
-  });
-}
-
-
 function analyzeGraph(): GraphAnalysis {
-  const topology = getTopology();
-  const roots = nodes.filter((node) => incomingEdges(node.id).length === 0);
-  const leaves = nodes.filter((node) => outgoingEdges(node.id).length === 0);
-  const bottlenecks = nodes.filter((node) => incomingEdges(node.id).length >= 2);
-  const warnings: string[] = [];
-  const maxLayerWidth = topology.layers.reduce((max, layer) => Math.max(max, layer.length), 0);
-  const danglingLeaves = leaves.filter((node) => node.kind !== "reward");
-
-  if (topology.hasCycle) {
-    warnings.push("Cycle detected. Puzzle dependency charts should normally be acyclic.");
-  }
-
-  if (roots.length === 0 && nodes.length > 0) {
-    warnings.push("No root nodes. The player may have no starting puzzle.");
-  }
-
-  if (danglingLeaves.length > 0) {
-    warnings.push(`Non-reward leaves: ${danglingLeaves.map((node) => node.title).join(", ")}.`);
-  }
-
-  if (maxLayerWidth > 5) {
-    warnings.push(`Layer width ${maxLayerWidth} may create heavy authoring and test debt.`);
-  }
-
-  if (bottlenecks.length === 0 && nodes.length > 3) {
-    warnings.push("No closers yet. Consider where branches intentionally collapse.");
-  }
-
-  if (routingError) {
-    warnings.push(`Connection routing error: ${routingError}`);
-  }
-
-  return {
-    roots,
-    leaves,
-    bottlenecks,
-    warnings,
-    topology,
-    maxLayerWidth,
-  };
+  return analyzeStructure(nodes, getTopology(), dependencyModel(), routingError);
 }
 
 let topologyNodes: PuzzleNode[] | null = null;
@@ -6482,100 +4657,24 @@ let topologyEdges: DependencyEdge[] | null = null;
 let cachedTopology: Topology;
 function getTopology(): Topology {
   if (topologyNodes !== nodes || topologyEdges !== edges) {
-    cachedTopology = computeTopology();
+    cachedTopology = computeTopology(nodes, dependencyModel());
     topologyNodes = nodes; topologyEdges = edges;
   }
   return cachedTopology;
 }
 
-function computeTopology(): Topology {
-  const inDegree = new Map<string, number>();
-  const children = new Map<string, string[]>();
-
-  nodes.forEach((node) => {
-    inDegree.set(node.id, 0);
-    children.set(node.id, []);
-  });
-
-  edges.forEach((edge) => {
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-    children.get(edge.from)?.push(edge.to);
-  });
-
-  // Kahn's algorithm, always emitting the position-smallest currently-available
-  // node. We walk the queue with a head index instead of shift() (no O(N) splice
-  // per step) and only re-sort the unprocessed tail when new nodes become ready,
-  // which preserves the exact ordering the renderer relied on.
-  const queue = nodes
-    .filter((node) => (inDegree.get(node.id) ?? 0) === 0)
-    .sort(compareNodesByPosition);
-  const order: PuzzleNode[] = [];
-  let head = 0;
-
-  while (head < queue.length) {
-    const node = queue[head];
-    head += 1;
-    order.push(node);
-    let addedReadyNode = false;
-
-    for (const childId of children.get(node.id) ?? []) {
-      const nextDegree = (inDegree.get(childId) ?? 0) - 1;
-      inDegree.set(childId, nextDegree);
-
-      if (nextDegree === 0) {
-        const child = getNode(childId);
-
-        if (child) {
-          queue.push(child);
-          addedReadyNode = true;
-        }
-      }
-    }
-
-    if (addedReadyNode && head < queue.length) {
-      const tail = queue.slice(head).sort(compareNodesByPosition);
-
-      for (let index = 0; index < tail.length; index += 1) {
-        queue[head + index] = tail[index];
-      }
-    }
-  }
-
-  const hasCycle = order.length !== nodes.length;
-  const orderedNodes = hasCycle ? [...nodes].sort(compareNodesByPosition) : order;
-  const layerByNode = new Map<string, number>();
-
-  orderedNodes.forEach((node) => {
-    const parentLayers = incomingEdges(node.id)
-      .map((edge) => layerByNode.get(edge.from))
-      .filter((layer): layer is number => typeof layer === "number");
-    const layer = parentLayers.length === 0 ? 0 : (node.prerequisiteMode === "any" ? minOf(parentLayers, 0) : maxOf(parentLayers, 0)) + 1;
-    layerByNode.set(node.id, layer);
-  });
-
-  const layers: PuzzleNode[][] = [];
-
-  for (const node of orderedNodes) {
-    const layer = layerByNode.get(node.id) ?? 0;
-
-    if (!layers[layer]) {
-      layers[layer] = [];
-    }
-
-    layers[layer].push(node);
-  }
-
-  return {
-    hasCycle,
-    order: orderedNodes,
-    layerByNode,
-    layers,
-  };
-}
-
 function dependencyModel() {
   if (modelNodes !== nodes || modelEdges !== edges) {
-    cachedModel = new DependencyModel(nodes, edges);
+    // Geometry, labels and styling replace records too. Keep structural caches
+    // when IDs, rules, narrative references and dependency endpoints agree.
+    if (!modelNodes || !modelEdges || nodes.length !== modelNodes.length || edges.length !== modelEdges.length ||
+        nodes.some((node, i) => {
+          const old = modelNodes![i];
+          return node.id !== old.id || node.prerequisiteMode !== old.prerequisiteMode ||
+            node.narrativeReferences !== old.narrativeReferences;
+        }) || edges.some((edge, i) => edge.from !== modelEdges![i].from || edge.to !== modelEdges![i].to)) {
+      cachedModel = new DependencyModel(nodes, edges);
+    }
     modelNodes = nodes;
     modelEdges = edges;
   }
@@ -6696,430 +4795,6 @@ function positionNodeForDrag(x: number, y: number): Point {
   };
 }
 
-function clampGroupDragDelta(
-  delta: Point,
-  positions: Array<{ x: number; y: number; width: number; height: number }>,
-): Point {
-  if (positions.length === 0) {
-    return delta;
-  }
-
-  const minDeltaX = maxOf(positions.map((position) => 30 - position.x), Number.NEGATIVE_INFINITY);
-  const maxDeltaX = minOf(
-    positions.map((position) => world.width - Math.max(250, position.width + 40) - position.x),
-    Number.POSITIVE_INFINITY,
-  );
-  const minDeltaY = maxOf(positions.map((position) => 42 - position.y), Number.NEGATIVE_INFINITY);
-  const maxDeltaY = minOf(
-    positions.map((position) => world.height - Math.max(150, position.height + 32) - position.y),
-    Number.POSITIVE_INFINITY,
-  );
-
-  return {
-    x: clamp(delta.x, minDeltaX, maxDeltaX),
-    y: clamp(delta.y, minDeltaY, maxDeltaY),
-  };
-}
-
-function snapCoordinate(value: number) {
-  return Math.round(value / SNAP_GRID_SIZE) * SNAP_GRID_SIZE;
-}
-
-function snapCoordinateWithin(value: number, min: number, max: number) {
-  const snapped = snapCoordinate(clamp(value, min, max));
-
-  if (snapped < min) {
-    return Math.ceil(min / SNAP_GRID_SIZE) * SNAP_GRID_SIZE;
-  }
-
-  if (snapped > max) {
-    return Math.floor(max / SNAP_GRID_SIZE) * SNAP_GRID_SIZE;
-  }
-
-  return snapped;
-}
-
-function normalizeReferencePosition(value: unknown): Point | undefined {
-  if (!isRecord(value) || typeof value.x !== "number" || typeof value.y !== "number" ||
-      !Number.isFinite(value.x) || !Number.isFinite(value.y)) return undefined;
-  return { x: Math.max(0, value.x), y: Math.max(0, value.y) };
-}
-
-function normalizeProjectDocument(value: unknown): GraphDocumentV2 {
-  const record = asRecord(value, "Graph file must be an object.");
-  if (record.format === "depdoodle.graph" && record.version === 1) {
-    const graph = normalizeGraphDocument(record);
-    return { format: "depdoodle.graph", version: 2, title: graph.title, description: graph.description,
-      tabs: [{ id: "tab-1", name: graph.title, description: "", world: {
-        width: graph.world?.width ?? EMPTY_GRAPH_WORLD.width,
-        height: graph.world?.height ?? EMPTY_GRAPH_WORLD.height,
-      }, nodes: graph.nodes, edges: graph.edges, groups: graph.groups ?? [], references: [] }] };
-  }
-  if (record.format !== "depdoodle.graph" || record.version !== 2) {
-    throw new Error("Unsupported graph format. Expected depdoodle.graph version 1 or 2.");
-  }
-  if (!Array.isArray(record.tabs) || !record.tabs.length) throw new Error("A project must contain at least one graph tab.");
-  const ids = new Set<string>();
-  const tabs = record.tabs.map(value => {
-    const raw = asRecord(value, "Graph tab must be an object.");
-    const id = stringValue(raw.id, "");
-    if (!id || ids.has(id)) throw new Error("Graph tabs must have unique, nonempty IDs.");
-    ids.add(id);
-    const name = stringValue(raw.name, "Untitled tab").trim() || "Untitled tab";
-    const graph = normalizeGraphDocument({ ...raw, format: "depdoodle.graph", version: 1, title: name });
-    for (const elements of [graph.nodes, graph.edges, graph.groups ?? []]) {
-      if (new Set(elements.map(element => element.id)).size !== elements.length) {
-        throw new Error(`Duplicate element IDs in tab “${name}”.`);
-      }
-    }
-    if (raw.references !== undefined && !Array.isArray(raw.references)) throw new Error("Tab references must be an array.");
-    const referenceIds = new Set<string>();
-    const references = (Array.isArray(raw.references) ? raw.references : []).map(value => {
-      const raw = asRecord(value, "Cross-tab reference must be an object.");
-      const reference: CrossTabReference = { id: stringValue(raw.id, ""), from: stringValue(raw.from, ""),
-        toTabId: stringValue(raw.toTabId, ""), toNodeId: stringValue(raw.toNodeId, ""), label: stringValue(raw.label, ""),
-        sourcePosition: normalizeReferencePosition(raw.sourcePosition), targetPosition: normalizeReferencePosition(raw.targetPosition) };
-      if (!reference.id || referenceIds.has(reference.id) || !reference.from || !reference.toTabId || !reference.toNodeId) {
-        throw new Error("Cross-tab references need unique IDs and both endpoints.");
-      }
-      referenceIds.add(reference.id);
-      return reference;
-    });
-    return { id, name, description: stringValue(raw.description, ""), world: { width: graph.world?.width ?? EMPTY_GRAPH_WORLD.width,
-      height: graph.world?.height ?? EMPTY_GRAPH_WORLD.height },
-      nodes: graph.nodes, edges: graph.edges, groups: graph.groups ?? [], references };
-  });
-  const byId = new Map(tabs.map(tab => [tab.id, tab]));
-  for (const tab of tabs) for (const reference of tab.references) {
-    if (reference.toTabId === tab.id || !tab.nodes.some(node => node.id === reference.from) ||
-        !byId.get(reference.toTabId)?.nodes.some(node => node.id === reference.toNodeId)) {
-      throw new Error(`Invalid cross-tab reference in “${tab.name}”. Both elements must exist in different tabs.`);
-    }
-  }
-  return { format: "depdoodle.graph", version: 2, title: stringValue(record.title, "Untitled Project"),
-    description: optionalString(record.description), tabs };
-}
-
-function normalizeGraphDocument(value: unknown): GraphDocumentV1 {
-  const record = asRecord(value, "Graph file must be an object.");
-
-  if (record.format !== "depdoodle.graph" || record.version !== 1) {
-    throw new Error("Unsupported graph format. Expected depdoodle.graph version 1.");
-  }
-
-  if (!Array.isArray(record.nodes) || !Array.isArray(record.edges)) {
-    throw new Error("Graph file must include nodes and edges arrays.");
-  }
-
-  const normalizedNodes = record.nodes.map((node) => normalizeGraphNode(node));
-  const legacyActByNodeId = legacyActMap(record.nodes, normalizedNodes);
-  const nodeIds = new Set(normalizedNodes.map((node) => node.id));
-  const normalizedEdges = record.edges
-    .map((edge) => normalizeGraphEdge(edge))
-    .filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
-  const explicitGroups = Array.isArray(record.groups)
-    ? record.groups
-        .map((group) => normalizeGraphGroup(group, nodeIds))
-        .filter((group) => group.nodeIds.length > 0)
-    : [];
-  const normalizedGroups = groupsWithLegacyActs(explicitGroups, normalizedNodes, legacyActByNodeId, normalizedEdges);
-  const worldRecord = isRecord(record.world) ? record.world : {};
-
-  return {
-    format: "depdoodle.graph",
-    version: 1,
-    title: stringValue(record.title, "Untitled Graph"),
-    description: optionalString(record.description),
-    world: {
-      width: optionalPositiveNumber(worldRecord.width),
-      height: optionalPositiveNumber(worldRecord.height),
-    },
-    nodes: normalizedNodes,
-    edges: normalizedEdges,
-    groups: normalizedGroups,
-  };
-}
-
-function normalizeGraphNode(value: unknown): PuzzleNode {
-  const record = asRecord(value, "Graph node must be an object.");
-  const id = stringValue(record.id, "");
-
-  if (!id) {
-    throw new Error("Graph node is missing an id.");
-  }
-
-  const kind = isNodeKind(record.kind) ? record.kind : "puzzle";
-  const difficulty = optionalDifficulty(record.difficulty);
-
-  return {
-    id,
-    title: stringValue(record.title, "Untitled puzzle"),
-    note: stringValue(record.note, ""),
-    kind,
-    color: sanitizeColor(stringValue(record.color, defaultNodeColor(kind))),
-    difficulty,
-    prerequisiteMode: record.prerequisiteMode === "any" ? "any" : "all",
-    narrativeReferences: Array.isArray(record.narrativeReferences)
-      ? [...new Set(record.narrativeReferences.filter((id): id is string => typeof id === "string" && id.length > 0))] : [],
-    x: finiteNumber(record.x, 80),
-    y: finiteNumber(record.y, 80),
-    width: clamp(finiteNumber(record.width, 220), MIN_NODE_WIDTH, MAX_NODE_WIDTH),
-    height: clamp(finiteNumber(record.height, 104), MIN_NODE_HEIGHT, MAX_NODE_HEIGHT),
-  };
-}
-
-function normalizeGraphEdge(value: unknown): DependencyEdge {
-  const record = asRecord(value, "Graph edge must be an object.");
-  const id = stringValue(record.id, "");
-  const from = stringValue(record.from, "");
-  const to = stringValue(record.to, "");
-
-  if (!id || !from || !to) {
-    throw new Error("Graph edge is missing an id, from, or to value.");
-  }
-
-  const edge: DependencyEdge = {
-    id,
-    from,
-    to,
-    label: stringValue(record.label, ""),
-    tokenType: isTokenType(record.tokenType) ? record.tokenType : "item",
-  };
-
-  const manualRoute = optionalPointArray(record.manualRoute);
-  const manualLabelPosition = optionalUnitNumber(record.manualLabelPosition);
-
-  if (manualRoute) {
-    edge.manualRoute = manualRoute;
-  }
-
-  if (typeof manualLabelPosition === "number") {
-    edge.manualLabelPosition = manualLabelPosition;
-  }
-
-  return edge;
-}
-
-function normalizeGraphGroup(value: unknown, knownNodeIds: Set<string>): PuzzleGroup {
-  const record = asRecord(value, "Graph group must be an object.");
-  const id = stringValue(record.id, "");
-
-  if (!id) {
-    throw new Error("Graph group is missing an id.");
-  }
-
-  const rawNodeIds = Array.isArray(record.nodeIds) ? record.nodeIds : [];
-  const nodeIds = [...new Set(rawNodeIds.map((nodeId) => stringValue(nodeId, "")).filter((nodeId) => knownNodeIds.has(nodeId)))];
-
-  return {
-    id,
-    name: stringValue(record.name, "Untitled group"),
-    color: sanitizeColor(stringValue(record.color, defaultGroupColor(1))),
-    nodeIds,
-    hidden: record.hidden === true,
-  };
-}
-
-function legacyActMap(rawNodes: unknown[], normalizedNodes: PuzzleNode[]) {
-  const actByNodeId = new Map<string, string>();
-
-  rawNodes.forEach((rawNode, index) => {
-    if (!isRecord(rawNode)) {
-      return;
-    }
-
-    const act = optionalString(rawNode.act)?.trim();
-    const node = normalizedNodes[index];
-
-    if (act && node) {
-      actByNodeId.set(node.id, act);
-    }
-  });
-
-  return actByNodeId;
-}
-
-function groupsWithLegacyActs(
-  explicitGroups: PuzzleGroup[],
-  graphNodes: PuzzleNode[],
-  legacyActByNodeId: Map<string, string>,
-  graphEdges: DependencyEdge[],
-) {
-  const visibleGroups = splitBeginningEndingGroups(explicitGroups, graphNodes, graphEdges);
-
-  if (legacyActByNodeId.size === 0) {
-    return visibleGroups;
-  }
-
-  const groupsByName = new Map(visibleGroups.map((group) => [group.name.trim().toLowerCase(), group]));
-  const assignedNodeIds = new Set(visibleGroups.flatMap((group) => group.nodeIds));
-  const nextGroups = visibleGroups.map(cloneGroup);
-  const nextGroupsByName = new Map(nextGroups.map((group) => [group.name.trim().toLowerCase(), group]));
-  const usedGroupIds = new Set(nextGroups.map((group) => group.id));
-
-  graphNodes.forEach((node) => {
-    const rawAct = legacyActByNodeId.get(node.id);
-    const act = rawAct ? visibleGroupNameForLegacyAct(rawAct, node, graphEdges) : undefined;
-
-    if (!act) {
-      return;
-    }
-
-    const key = act.toLowerCase();
-    const matchingExplicitGroup = groupsByName.get(key);
-
-    if (!matchingExplicitGroup && assignedNodeIds.has(node.id)) {
-      return;
-    }
-
-    let group = nextGroupsByName.get(key);
-
-    if (!group) {
-      group = {
-        id: uniqueGroupId(`g-${slugify(act) || "legacy-act"}`, usedGroupIds),
-        name: act,
-        color: legacyActGroupColor(act, graphNodes, legacyActByNodeId, graphEdges),
-        nodeIds: [],
-        hidden: false,
-      };
-      nextGroups.push(group);
-      nextGroupsByName.set(key, group);
-      usedGroupIds.add(group.id);
-    }
-
-    if (!group.nodeIds.includes(node.id)) {
-      group.nodeIds.push(node.id);
-    }
-  });
-
-  return nextGroups.filter((group) => group.nodeIds.length > 0);
-}
-
-function splitBeginningEndingGroups(
-  graphGroups: PuzzleGroup[],
-  graphNodes: PuzzleNode[],
-  graphEdges: DependencyEdge[],
-) {
-  const splitGroups: PuzzleGroup[] = [];
-  const usedGroupIds = new Set(graphGroups.map((group) => group.id));
-
-  graphGroups.forEach((group) => {
-    if (!isBeginningEndingName(group.name)) {
-      splitGroups.push(cloneGroup(group));
-      return;
-    }
-
-    const beginningNodeIds: string[] = [];
-    const endingNodeIds: string[] = [];
-
-    group.nodeIds.forEach((nodeId) => {
-      const node = graphNodes.find((candidate) => candidate.id === nodeId);
-
-      if (!node) {
-        return;
-      }
-
-      if (beginningEndingGroupNameForNode(node, graphEdges) === "Beginning") {
-        beginningNodeIds.push(nodeId);
-      } else {
-        endingNodeIds.push(nodeId);
-      }
-    });
-
-    if (beginningNodeIds.length > 0) {
-      splitGroups.push({
-        ...group,
-        id: uniqueGroupId("g-beginning", usedGroupIds),
-        name: "Beginning",
-        color: "#d72a15",
-        nodeIds: beginningNodeIds,
-      });
-      usedGroupIds.add(splitGroups[splitGroups.length - 1].id);
-    }
-
-    if (endingNodeIds.length > 0) {
-      splitGroups.push({
-        ...group,
-        id: uniqueGroupId("g-ending", usedGroupIds),
-        name: "Ending",
-        color: "#7f6699",
-        nodeIds: endingNodeIds,
-      });
-      usedGroupIds.add(splitGroups[splitGroups.length - 1].id);
-    }
-  });
-
-  return splitGroups;
-}
-
-function visibleGroupNameForLegacyAct(act: string, node: PuzzleNode, graphEdges: DependencyEdge[]) {
-  return isBeginningEndingName(act) ? beginningEndingGroupNameForNode(node, graphEdges) : act;
-}
-
-function isBeginningEndingName(name: string) {
-  return name.trim().toLowerCase() === "beginning / ending";
-}
-
-function beginningEndingGroupNameForNode(node: PuzzleNode, graphEdges: DependencyEdge[]) {
-  const normalizedTitle = node.title.trim().toLowerCase();
-  const incoming = graphEdges.filter((edge) => edge.to === node.id).length;
-
-  return incoming === 0 || /\b(begin|start|opening|intro)\b/.test(normalizedTitle) ? "Beginning" : "Ending";
-}
-
-function legacyActGroupColor(
-  act: string,
-  graphNodes: PuzzleNode[],
-  legacyActByNodeId: Map<string, string>,
-  graphEdges: DependencyEdge[],
-) {
-  const fallbackColors: Record<string, string> = {
-    beginning: "#d72a15",
-    "beginning / ending": "#d72a15",
-    bernard: "#6395dc",
-    ending: "#7f6699",
-    hoagie: "#f19c49",
-    laverne: "#008d00",
-  };
-  const semanticColor = fallbackColors[act.toLowerCase()];
-
-  if (semanticColor) {
-    return semanticColor;
-  }
-
-  const firstNodeColor = graphNodes.find((node) => {
-    const rawAct = legacyActByNodeId.get(node.id);
-
-    return rawAct ? visibleGroupNameForLegacyAct(rawAct, node, graphEdges) === act : false;
-  })?.color;
-
-  if (firstNodeColor) {
-    return firstNodeColor;
-  }
-
-  return defaultGroupColor(1);
-}
-
-function uniqueGroupId(baseId: string, usedGroupIds: Set<string>) {
-  let candidate = baseId;
-  let suffix = 2;
-
-  while (usedGroupIds.has(candidate)) {
-    candidate = `${baseId}-${suffix}`;
-    suffix += 1;
-  }
-
-  return candidate;
-}
-
-function slugify(value: string) {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-}
-
 function rememberGraph(document: GraphDocumentV2, sourceName: string, filePath?: string) {
   const openedAt = new Date().toISOString();
   const id = recentGraphId(document.title, sourceName, filePath);
@@ -7134,74 +4809,21 @@ function rememberGraph(document: GraphDocumentV2, sourceName: string, filePath?:
     },
     ...recentGraphs.filter((recent) => recent.id !== id),
   ].slice(0, 8);
-  saveRecentGraphs();
+  saveRecentGraphs(recentGraphs);
 }
 
 function forgetRecentGraph(recentId: string) {
   recentGraphs = recentGraphs.filter((recent) => recent.id !== recentId);
-  saveRecentGraphs();
+  saveRecentGraphs(recentGraphs);
   renderWelcome();
   hydrateIcons();
 }
 
 function clearRecentGraphs() {
   recentGraphs = [];
-  saveRecentGraphs();
+  saveRecentGraphs(recentGraphs);
   renderWelcome();
   hydrateIcons();
-}
-
-function loadRecentGraphs(): RecentGraph[] {
-  try {
-    const raw = localStorage.getItem(RECENT_GRAPHS_STORAGE_KEY);
-
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw);
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .map((value) => {
-        if (!isRecord(value)) {
-          return null;
-        }
-
-        try {
-          const document = normalizeProjectDocument(value.document);
-          const title = stringValue(value.title, document.title);
-          const sourceName = stringValue(value.sourceName, "Recent graph");
-          const filePath = optionalString(value.filePath);
-
-          if (sourceName === "Bundled sample") {
-            return null;
-          }
-
-          const recent: RecentGraph = {
-            id: stringValue(value.id, recentGraphId(title, sourceName, filePath)),
-            title,
-            sourceName,
-            openedAt: stringValue(value.openedAt, ""),
-            document,
-          };
-
-          if (filePath) {
-            recent.filePath = filePath;
-          }
-
-          return recent;
-        } catch {
-          return null;
-        }
-      })
-      .filter((recent): recent is RecentGraph => recent !== null);
-  } catch {
-    return [];
-  }
 }
 
 function loadThemeMode(): ThemeMode {
@@ -7269,165 +4891,6 @@ function applyTheme(nextTheme: ThemeMode) {
   themeLabel.textContent = nextTheme === "dark" ? "Dark" : "Light";
 }
 
-function saveRecentGraphs() {
-  // Each entry embeds a full graph document, so a few large graphs can blow the
-  // ~5MB localStorage quota. Rather than dropping the whole list on a quota
-  // error, retry with progressively fewer (most-recent-first) entries so the
-  // newest graphs still persist.
-  for (let limit = recentGraphs.length; limit >= 0; limit -= 1) {
-    try {
-      localStorage.setItem(RECENT_GRAPHS_STORAGE_KEY, JSON.stringify(recentGraphs.slice(0, limit)));
-      return;
-    } catch {
-      // Try again with one fewer entry; if even an empty list fails, storage is
-      // unavailable and recents are simply not persisted this session.
-    }
-  }
-}
-
-function cloneGraphDocument(document: GraphDocumentV2): GraphDocumentV2 {
-  return JSON.parse(JSON.stringify(document)) as GraphDocumentV2;
-}
-
-function cloneEdge(edge: DependencyEdge): DependencyEdge {
-  return {
-    ...edge,
-    manualRoute: edge.manualRoute?.map((point) => ({ ...point })),
-  };
-}
-
-function cloneGroup(group: PuzzleGroup): PuzzleGroup {
-  return {
-    ...group,
-    nodeIds: [...group.nodeIds],
-  };
-}
-
-
-// When a file path is known it is the stable identity for a recent entry, so
-// editing the chart title (or re-saving) updates the existing entry instead of
-// spawning a duplicate. Only fall back to source-name + title when there is no
-// path (e.g. browser downloads).
-function recentGraphId(title: string, sourceName: string, filePath?: string) {
-  return (filePath && filePath.trim() ? filePath : `${sourceName}::${title}`).toLowerCase();
-}
-
-function measureGraphBounds(graphNodes: PuzzleNode[], graphEdges: DependencyEdge[] = []) {
-  const xs = graphNodes.map(node => node.x + node.width + 220);
-  const ys = graphNodes.map(node => node.y + node.height + 220);
-  graphEdges.forEach(edge => edge.manualRoute?.forEach(point => { xs.push(point.x + 220); ys.push(point.y + 220); }));
-  return {
-    width: Math.ceil(maxOf(xs, EMPTY_GRAPH_WORLD.width)),
-    height: Math.ceil(maxOf(ys, EMPTY_GRAPH_WORLD.height)),
-  };
-}
-
-function nextSerial(ids: string[], prefix: string) {
-  const max = ids.reduce((highest, id) => {
-    if (!id.startsWith(prefix)) {
-      return highest;
-    }
-
-    const parsed = Number(id.slice(prefix.length));
-    return Number.isFinite(parsed) ? Math.max(highest, parsed) : highest;
-  }, 0);
-
-  return max + 1;
-}
-
-function asRecord(value: unknown, message = "Expected an object."): Record<string, unknown> {
-  if (!isRecord(value)) {
-    throw new Error(message);
-  }
-
-  return value;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function stringValue(value: unknown, fallback: string) {
-  return typeof value === "string" ? value : fallback;
-}
-
-function optionalString(value: unknown) {
-  return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function finiteNumber(value: unknown, fallback: number) {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function optionalPositiveNumber(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-function optionalUnitNumber(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) ? clamp(value, 0, 1) : undefined;
-}
-
-function optionalPointArray(value: unknown) {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-
-  const points = value
-    .map((point) => {
-      if (!isRecord(point)) {
-        return null;
-      }
-
-      const x = typeof point.x === "number" && Number.isFinite(point.x) ? point.x : null;
-      const y = typeof point.y === "number" && Number.isFinite(point.y) ? point.y : null;
-
-      return x === null || y === null ? null : { x, y };
-    })
-    .filter((point): point is Point => point !== null);
-
-  return points.length >= 2 ? points : undefined;
-}
-
-function optionalDifficulty(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) ? clamp(Math.round(value), 1, 5) : undefined;
-}
-
-function isNodeKind(value: unknown): value is NodeKind {
-  return value === "puzzle" || value === "gate" || value === "reward";
-}
-
-function isTokenType(value: unknown): value is DependencyEdge["tokenType"] {
-  return value === "item" || value === "access" || value === "fact" || value === "state" || value === "permission";
-}
-
-function defaultNodeColor(kind: NodeKind) {
-  const colors: Record<NodeKind, string> = {
-    puzzle: "#549aa3",
-    gate: "#c18b2c",
-    reward: "#7f6699",
-  };
-
-  return colors[kind];
-}
-
-function defaultGroupColor(serial = 1) {
-  const colors = ["#006a6a", "#6c5d8f", "#8c5a00", "#7a4d7c", "#2f6b3f", "#8a4b3e"];
-
-  return colors[(Math.max(1, serial) - 1) % colors.length];
-}
-
-function nodeColor(node: PuzzleNode) {
-  return sanitizeColor(node.color || defaultNodeColor(node.kind));
-}
-
-function groupColor(group: PuzzleGroup) {
-  return sanitizeColor(group.color || defaultGroupColor(1));
-}
-
-function sanitizeColor(value: string) {
-  return /^#[0-9a-f]{6}$/i.test(value) ? value : "#549aa3";
-}
-
 function renderKindOptions(selected: NodeKind) {
   return (["puzzle", "gate", "reward"] as NodeKind[])
     .map(
@@ -7444,98 +4907,6 @@ function renderTokenOptions(selected: DependencyEdge["tokenType"]) {
         `<option value="${token}" ${token === selected ? "selected" : ""}>${labelForToken(token)}</option>`,
     )
     .join("");
-}
-
-function labelForKind(kind: NodeKind) {
-  const labels: Record<NodeKind, string> = {
-    puzzle: "Puzzle",
-    gate: "Gate",
-    reward: "Reward",
-  };
-
-  return labels[kind];
-}
-
-function labelForToken(token: DependencyEdge["tokenType"]) {
-  const labels: Record<DependencyEdge["tokenType"], string> = {
-    item: "Item",
-    access: "Access",
-    fact: "Fact",
-    state: "State",
-    permission: "Permission",
-  };
-
-  return labels[token];
-}
-
-function compareNodesByPosition(a: PuzzleNode, b: PuzzleNode) {
-  if (a.x === b.x) {
-    return a.y - b.y;
-  }
-
-  return a.x - b.x;
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, value));
-}
-
-// Reduce-based min/max. Spreading a large array into Math.min/Math.max
-// (`Math.max(...points)`) throws a RangeError once the argument count gets big,
-// so these are used on any array whose length scales with the graph size. The
-// fallback is returned only for an empty array; otherwise the accumulator is
-// seeded from the first element so a real extremum is always found.
-function maxOf(values: number[], fallback: number) {
-  if (values.length === 0) {
-    return fallback;
-  }
-
-  let result = values[0];
-
-  for (let index = 1; index < values.length; index += 1) {
-    if (values[index] > result) {
-      result = values[index];
-    }
-  }
-
-  return result;
-}
-
-function minOf(values: number[], fallback: number) {
-  if (values.length === 0) {
-    return fallback;
-  }
-
-  let result = values[0];
-
-  for (let index = 1; index < values.length; index += 1) {
-    if (values[index] < result) {
-      result = values[index];
-    }
-  }
-
-  return result;
-}
-
-function round(value: number) {
-  return Math.round(value * 10) / 10;
-}
-
-function roundZoom(value: number) {
-  return Math.round(value * 100) / 100;
-}
-
-function escapeHtml(value: string) {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
-
-function escapeAttribute(value: string) {
-  return escapeHtml(value).replace(/`/g, "&#096;");
 }
 
 function hydrateIcons() {
@@ -7592,7 +4963,7 @@ function installDebugApi() {
       openGraphDocument(document, "Debug graph", false);
     },
     waitForRouting: async () => {
-      if (!(await initializeLayoutEngine())) throw new Error(routingError ?? "Unable to load the connection router.");
+      await router.engine();
       await ensureAutomaticRouting();
     },
   };
@@ -7611,8 +4982,33 @@ must<HTMLButtonElement>("#reroute-graph").addEventListener("click", () => { void
 
 must<HTMLInputElement>("#node-search").addEventListener("input", renderExplorer);
 must<HTMLElement>("#search-results").addEventListener("click", event => {
-  const target = (event.target as Element).closest<HTMLButtonElement>("[data-search-node]");
-  if (target?.dataset.searchNode) inspectNodes([target.dataset.searchNode], target.dataset.searchNode);
+  const target = (event.target as Element).closest<HTMLButtonElement>("[data-search-tab]");
+  if (!target) return;
+  switchGraphTab(target.dataset.searchTab!);
+  if (target.dataset.searchNode) visitResult(target.dataset.searchNode, "node");
+  if (target.dataset.searchEdge) visitResult(target.dataset.searchEdge, "edge");
+});
+must<HTMLElement>(".study-actions").addEventListener("click", event => {
+  const button = (event.target as HTMLElement).closest<HTMLElement>("[data-study]");
+  if (button) showInsights(button.dataset.study!, nodes, edges, new PlayRules(dependencyModel(), edges), visitResult);
+});
+must<HTMLElement>("#end-impact").addEventListener("click", () => { skippedId = null; render(); });
+for (const root of [inspector, must<HTMLElement>("#impact-report")]) {
+  root.addEventListener("click", event => {
+    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-inspect]");
+    if (target?.dataset.inspect) visitResult(target.dataset.inspect, "node");
+  });
+}
+warningsPanel.addEventListener("click", event => {
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-example]");
+  if (!target?.dataset.example) return;
+  const [id, ref] = JSON.parse(target.dataset.example) as [string, string];
+  const order = new PlayRules(dependencyModel(), edges).counterexample(id, ref);
+  const title = (id: string) => escapeHtml(getNode(id)?.title ?? id);
+  showPanel("Narrative check", order
+    ? `<p>You can reach <strong>${title(id)}</strong> without <strong>${title(ref)}</strong>.</p>
+      <ol>${order.map(step => `<li>${title(step)}</li>`).join("")}</ol>`
+    : "<p>No playable example found. Check for unreachable puzzles or conflicting consumables.</p>");
 });
 must<HTMLButtonElement>("#clear-focus").addEventListener("click", clearFocus);
 must<HTMLButtonElement>("[data-clear-focus]").addEventListener("click", clearFocus);
@@ -7672,4 +5068,8 @@ if (isTauriRuntime()) {
 render();
 installDebugApi();
 
-export { reorderGraphTab, createProjectDocument, switchGraphTab, addGraphTab, normalizeProjectDocument, renderGraphToSvgBlob, openGraphDocument, analyzeGraph, criticalPathForAnalysis, createGraphDocument, saveGraph, addCrossTabReference, renderGraphToCanvas, handleNativeCloseRequest, ensureAutomaticRouting };
+export {
+  reorderGraphTab, createProjectDocument, switchGraphTab, addGraphTab, normalizeProjectDocument,
+  renderGraphToSvgBlob, openGraphDocument, analyzeGraph, criticalPathForAnalysis, createGraphDocument,
+  saveGraph, addCrossTabReference, renderGraphToCanvas, handleNativeCloseRequest, ensureAutomaticRouting,
+};

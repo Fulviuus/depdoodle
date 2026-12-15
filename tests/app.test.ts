@@ -215,9 +215,10 @@ describe("connection routing and confirmed box layout", () => {
   it("saves confirmed routes and can undo them", async () => {
     const before=app.createGraphDocument();
     vi.mocked(window.confirm).mockReturnValue(true); click("reroute-graph");
-    await vi.waitFor(()=>expect(app.createGraphDocument().edges[0].manualRoute).toBeDefined());
+    await vi.waitFor(()=>expect(app.createGraphDocument().edges[0].automaticRoute).toBeDefined());
     const after=app.createGraphDocument();
-    expect(after.edges[0].manualRoute?.length).toBeGreaterThanOrEqual(2);
+    expect(after.edges[0].automaticRoute?.points.length).toBeGreaterThanOrEqual(2);
+    expect(after.edges[0].manualRoute).toBeUndefined();
     expect(after.nodes).toEqual(before.nodes);
     click("undo-graph"); expect(app.createGraphDocument()).toEqual(before);
     app.openGraphDocument(after,"saved.depdoodle",false);
@@ -382,7 +383,7 @@ describe("background routing", () => {
     await window.__depdoodleDebug!.autoLayout();
     expect(routing.layout.mock.calls.at(-1)?.[0]).not.toContain("left:");
     expect(app.createGraphDocument().nodes).not.toEqual(before.nodes);
-    expect(app.createGraphDocument().edges[0].manualRoute).toBeDefined();
+    expect(app.createGraphDocument().edges[0].automaticRoute).toBeDefined();
     click("undo-graph");
     expect(app.createGraphDocument()).toEqual(before);
   });
@@ -1376,5 +1377,520 @@ describe("auto layout with cross-tab reference cards", () => {
     await window.__depdoodleDebug!.autoLayout();
     expect(app.createProjectDocument()).toEqual(before);
     expect(routing.layout).not.toHaveBeenCalled();
+  });
+});
+
+describe("wheel zoom and right-button panning", () => {
+  const canvas = () => document.getElementById("canvas-scroll")!;
+  const space = () => document.getElementById("graph-space")!;
+  const zoom = () => Number(document.getElementById("zoom-level")!.textContent!.replace("%", ""));
+  const pointer = (type: string, x = 400, y = 300, button = 2) =>
+    new MouseEvent(type, {bubbles:true,cancelable:true,button,buttons:button === 2 ? 2 : 1,clientX:x,clientY:y});
+  const wheel = (deltaY: number, target: Element = canvas(), deltaMode = 0) => {
+    const event = new WheelEvent("wheel", {bubbles:true,cancelable:true,clientX:250,clientY:200,deltaY,deltaMode});
+    target.dispatchEvent(event);
+    return event;
+  };
+
+  it("zooms with an unmodified wheel and keeps the point under the pointer fixed", () => {
+    vi.spyOn(canvas(),"getBoundingClientRect").mockReturnValue({left:50,top:40} as DOMRect);
+    canvas().scrollLeft=100; canvas().scrollTop=80;
+    const before = app.createProjectDocument();
+    const anchorX = (100+200)/(zoom()/100), anchorY = (80+160)/(zoom()/100);
+    expect(wheel(-100).defaultPrevented).toBe(true);
+    expect(zoom()).toBeGreaterThan(100);
+    expect((canvas().scrollLeft+200)/(zoom()/100)).toBeCloseTo(anchorX);
+    expect((canvas().scrollTop+160)/(zoom()/100)).toBeCloseTo(anchorY);
+    expect(wheel(100).defaultPrevented).toBe(true);
+    expect(zoom()).toBe(100);
+    expect(app.createProjectDocument()).toEqual(before);
+    expect(routing.layout).not.toHaveBeenCalled();
+    vi.mocked(canvas().getBoundingClientRect).mockRestore();
+  });
+
+  it("handles line and page wheel deltas and clamps the zoom limits", () => {
+    const before=zoom();
+    wheel(-3,canvas(),WheelEvent.DOM_DELTA_LINE);
+    expect(zoom()).toBeGreaterThan(before);
+    Object.defineProperty(canvas(),"clientHeight",{value:600,configurable:true});
+    wheel(1,canvas(),WheelEvent.DOM_DELTA_PAGE);
+    expect(zoom()).toBeLessThan(before);
+    delete (canvas() as Partial<HTMLElement>).clientHeight;
+    for(let i=0;i<30;i++) wheel(-1000);
+    expect(zoom()).toBe(250);
+    for(let i=0;i<50;i++) wheel(1000);
+    expect(zoom()).toBe(10);
+    wheel(1000);
+    expect(zoom()).toBe(10);
+  });
+
+  it("leaves sidebar scrolling and horizontal-only wheel events alone", () => {
+    const before=zoom();
+    expect(wheel(100,document.querySelector('.inspector-pane')!).defaultPrevented).toBe(false);
+    const horizontal=new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaX:100});
+    canvas().dispatchEvent(horizontal);
+    expect(horizontal.defaultPrevented).toBe(false);
+    expect(zoom()).toBe(before);
+  });
+
+  it.each(["canvas", "node", "edge", "reference", "resize handle"])("pans over a %s without changing the project or selection", async targetKind => {
+    app.openGraphDocument(chapterProject(true),"pan.depdoodle",false);
+    await app.ensureAutomaticRouting(); routing.layout.mockClear();
+    chooseNode("B");
+    const target = targetKind === "canvas" ? space() : targetKind === "node" ? document.querySelector('.node[data-node-id="B"]')!
+      : targetKind === "edge" ? document.querySelector('.edge-hit')! : targetKind === "reference" ? document.querySelector('.cross-tab-card')!
+      : document.querySelector('.node[data-node-id="B"] .resize-se')!;
+    const selected = [...document.querySelectorAll<HTMLElement>('.node.selected')].map(node=>node.dataset.nodeId);
+    const before=app.createProjectDocument();
+    canvas().scrollLeft=200;canvas().scrollTop=160;
+    const down=pointer("pointerdown");target.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    expect(canvas().classList.contains("is-panning")).toBe(true);
+    window.dispatchEvent(pointer("pointermove",330,260));
+    expect(canvas().scrollLeft).toBe(270);expect(canvas().scrollTop).toBe(200);
+    window.dispatchEvent(pointer("pointerup",330,260));
+    expect(canvas().classList.contains("is-panning")).toBe(false);
+    expect(app.createProjectDocument()).toEqual(before);
+    expect([...document.querySelectorAll<HTMLElement>('.node.selected')].map(node=>node.dataset.nodeId)).toEqual(selected);
+    expect(document.getElementById("save-status")?.textContent).toBe("Saved");
+    expect(routing.layout).not.toHaveBeenCalled();
+  });
+
+  it("pans in screen pixels at different zoom levels", () => {
+    click("zoom-out");click("zoom-out");
+    canvas().scrollLeft=300;canvas().scrollTop=200;
+    space().dispatchEvent(pointer("pointerdown"));
+    window.dispatchEvent(pointer("pointermove",320,250));
+    window.dispatchEvent(pointer("pointerup",320,250));
+    expect(canvas().scrollLeft).toBe(380);expect(canvas().scrollTop).toBe(250);
+  });
+
+  it.each(["pointercancel","blur","Escape"])("releases the grab cursor on %s and removes movement listeners", finish => {
+    canvas().scrollLeft=200;canvas().scrollTop=160;
+    space().dispatchEvent(pointer("pointerdown"));
+    window.dispatchEvent(pointer("pointermove",330,260));
+    if(finish === "Escape") document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+    else window.dispatchEvent(finish === "blur" ? new Event("blur") : pointer("pointercancel"));
+    window.dispatchEvent(pointer("pointermove",100,100));
+    expect(canvas().scrollLeft).toBe(270);expect(canvas().scrollTop).toBe(200);
+    expect(canvas().classList.contains("is-panning")).toBe(false);
+  });
+
+  it("suppresses the canvas context menu without suppressing text-field menus", () => {
+    const menu=new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2});
+    document.querySelector('.node')!.dispatchEvent(menu);
+    expect(menu.defaultPrevented).toBe(true);
+    const textMenu=new MouseEvent("contextmenu",{bubbles:true,cancelable:true,button:2});
+    document.getElementById("tab-name")!.dispatchEvent(textMenu);
+    expect(textMenu.defaultPrevented).toBe(false);
+  });
+
+  it.each(["tool-node", "tool-connect"])("preserves the %s tool without creating elements while panning", tool => {
+    click(tool);
+    const before=app.createProjectDocument();
+    space().dispatchEvent(pointer("pointerdown"));
+    window.dispatchEvent(pointer("pointermove",330,260));
+    window.dispatchEvent(pointer("pointerup",330,260));
+    expect(app.createProjectDocument()).toEqual(before);
+    expect(document.getElementById(tool)!.classList.contains("active")).toBe(true);
+    expect(document.querySelector('.node-placement-ghost')).toBeNull();
+  });
+
+  it("keeps the panned view per tab and ends a gesture when switching tabs", () => {
+    app.openGraphDocument(chapterProject(),"pan.depdoodle",false);
+    canvas().scrollLeft=200;canvas().scrollTop=160;
+    space().dispatchEvent(pointer("pointerdown"));
+    window.dispatchEvent(pointer("pointermove",330,260));
+    app.switchGraphTab("chapter-2");
+    const left=canvas().scrollLeft,top=canvas().scrollTop;
+    window.dispatchEvent(pointer("pointermove",100,100));
+    expect(canvas().scrollLeft).toBe(left);expect(canvas().scrollTop).toBe(top);
+    expect(canvas().classList.contains("is-panning")).toBe(false);
+    app.switchGraphTab("chapter-1");
+    expect(canvas().scrollLeft).toBe(270);expect(canvas().scrollTop).toBe(200);
+  });
+});
+
+describe("generated connections after moving a section", () => {
+  const pointer = (type: string, x: number, y: number, shiftKey=false) => new MouseEvent(type,{bubbles:true,button:0,clientX:x,clientY:y,shiftKey});
+  const points = (id: string) => [...document.querySelector(`.edge-group[data-edge-id="${id}"] .edge-path`)!.getAttribute("d")!.matchAll(/(?:M|L)\s+(-?[\d.]+)\s+(-?[\d.]+)/g)].map(match=>({x:Number(match[1]),y:Number(match[2])}));
+  const frame = () => new Promise<void>(resolve => window.requestAnimationFrame(()=>resolve()));
+  const fixture = () => ({...graph(),nodes:[node("A",100),node("B",400),node("C",800)],edges:[...graph().edges,{id:"bc",from:"B",to:"C",label:"Unlock",tokenType:"state" as const}],
+    groups:[{id:"section",name:"Section",color:"#549aa3",hidden:false,nodeIds:["A","B"]}]});
+  const arrange = async () => {
+    app.openGraphDocument(fixture(),"section.depdoodle",false);
+    await app.ensureAutomaticRouting();
+    vi.mocked(window.confirm).mockReturnValue(true);
+    await window.__depdoodleDebug!.autoLayout();
+  };
+
+  it.each(["selection","group"] as const)("reroutes internal and external connections while moving a %s after Auto Layout", async mode => {
+    await arrange();
+    const saved = app.createProjectDocument();
+    // Reproduce the same bug after reopening a saved, automatically laid-out chart.
+    app.openGraphDocument(saved,"section.depdoodle",false);
+    await app.ensureAutomaticRouting();
+    const original = app.createGraphDocument().nodes;
+    const a = original.find(node=>node.id==="A")!;
+    if (mode === "selection") {
+      document.querySelector('.node[data-node-id="A"]')!.dispatchEvent(pointer("pointerdown",a.x+10,a.y+10));
+      window.dispatchEvent(pointer("pointerup",a.x+10,a.y+10));
+      document.querySelector('.node[data-node-id="B"]')!.dispatchEvent(pointer("pointerdown",0,0,true));
+      document.querySelector('.node[data-node-id="A"]')!.dispatchEvent(pointer("pointerdown",a.x+10,a.y+10));
+    } else document.querySelector('.group-header')!.dispatchEvent(pointer("pointerdown",a.x,a.y-30));
+    routing.layout.mockClear();
+    const startY = mode === "selection" ? a.y+10 : a.y-30;
+    window.dispatchEvent(pointer("pointermove",a.x+(mode === "selection" ? 10 : 0),startY+600));
+    await frame(); await app.ensureAutomaticRouting();
+    const moved = app.createGraphDocument();
+    expect(moved.nodes.find(node=>node.id==="A")!.y).toBeGreaterThan(a.y+500);
+    expect(moved.nodes.find(node=>node.id==="C")).toEqual(original.find(node=>node.id==="C"));
+    expect(moved.edges.every(edge=>!edge.manualRoute && !edge.automaticRoute)).toBe(true);
+    expect(routing.layout).toHaveBeenCalledOnce();
+    expect(routing.layout.mock.calls[0][0]).toContain("left:");
+    const internal = points("ab"),external = points("bc");
+    expect(Math.min(...internal.map(point=>point.y))).toBeGreaterThan(a.y+500);
+    window.dispatchEvent(pointer("pointerup",0,0)); await app.ensureAutomaticRouting();
+    expect(points("ab")).toEqual(internal);expect(points("bc")).toEqual(external);
+    click("undo-graph");await app.ensureAutomaticRouting();
+    expect(app.createGraphDocument().nodes).toEqual(original);
+    expect(app.createGraphDocument().edges).toEqual(saved.tabs[0].edges);
+    click("redo-graph");await app.ensureAutomaticRouting();
+    expect(app.createGraphDocument().nodes).toEqual(moved.nodes);
+  });
+
+  it("preserves generated bends and label placement on save/reopen without classifying them as manual", async () => {
+    await arrange();
+    const saved=app.createProjectDocument();
+    const path=points("bc");
+    expect(saved.tabs[0].edges.every(edge=>edge.automaticRoute && !edge.manualRoute)).toBe(true);
+    app.openGraphDocument(saved,"section.depdoodle",false); await app.ensureAutomaticRouting();
+    routing.layout.mockClear();
+    expect(points("bc")).toEqual(path);
+    click("view-pacing");click("view-chart");
+    expect(points("bc")).toEqual(path);
+    expect(routing.layout).not.toHaveBeenCalled();
+    expect(document.getElementById("save-status")?.textContent).toBe("Saved");
+  });
+
+  it("keeps cancelled resizing of a laid-out chart clean, including its saved routes", async () => {
+    await arrange();
+    const saved=app.createProjectDocument();
+    app.openGraphDocument(saved,"section.depdoodle",false);
+    chooseNode("A");
+    const before=app.createProjectDocument();
+    document.querySelector('.node[data-node-id="A"] .resize-se')!.dispatchEvent(pointer("pointerdown",200,200));
+    window.dispatchEvent(pointer("pointermove",260,260));
+    document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+    await app.ensureAutomaticRouting();
+    expect(app.createProjectDocument()).toEqual(before);
+    expect(document.getElementById("save-status")?.textContent).toBe("Saved");
+    expect((document.getElementById("undo-graph") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("reroutes saved generated paths after resizing but retains a manually positioned label", async () => {
+    await arrange();
+    const before=app.createGraphDocument();
+    document.querySelector('.edge-group[data-edge-id="bc"] .edge-label')!.dispatchEvent(pointer("pointerdown",600,120));
+    window.dispatchEvent(pointer("pointermove",700,200));window.dispatchEvent(pointer("pointerup",700,200));
+    const position=app.createGraphDocument().edges.find(edge=>edge.id==="bc")!.manualLabelPosition;
+    expect(position).toBeDefined();
+    chooseNode("B");
+    document.querySelector('.node[data-node-id="B"] .resize-se')!.dispatchEvent(pointer("pointerdown",600,200));
+    window.dispatchEvent(pointer("pointermove",670,250));window.dispatchEvent(pointer("pointerup",670,250));
+    await app.ensureAutomaticRouting();
+    expect(app.createGraphDocument().nodes.find(node=>node.id==="B")!.width).toBeGreaterThan(before.nodes[1].width);
+    expect(app.createGraphDocument().edges.find(edge=>edge.id==="bc")!.manualLabelPosition).toBe(position);
+    expect(app.createGraphDocument().edges.every(edge=>!edge.automaticRoute && !edge.manualRoute)).toBe(true);
+  });
+
+  it("makes a dragged connector manual and carries its bends when both endpoints move", async () => {
+    await arrange();
+    document.querySelector('.edge-group[data-edge-id="ab"] .edge-hit')!.dispatchEvent(pointer("pointerdown",300,120));
+    window.dispatchEvent(pointer("pointermove",310,150));window.dispatchEvent(pointer("pointerup",310,150));
+    const edge=app.createGraphDocument().edges.find(edge=>edge.id==="ab")!;
+    expect(edge.manualRoute).toBeDefined();expect(edge.automaticRoute).toBeUndefined();
+    const a=app.createGraphDocument().nodes[0];
+    document.querySelector('.group-header')!.dispatchEvent(pointer("pointerdown",a.x,a.y));
+    window.dispatchEvent(pointer("pointermove",a.x,a.y+480));window.dispatchEvent(pointer("pointerup",a.x,a.y+480));
+    const moved=app.createGraphDocument();
+    const dy=moved.nodes[0].y-a.y,dx=moved.nodes[0].x-a.x;
+    expect(moved.edges.find(edge=>edge.id==="ab")!.manualRoute).toEqual(edge.manualRoute!.map(point=>({x:point.x+dx,y:point.y+dy})));
+    expect(moved.edges.find(edge=>edge.id==="bc")!.automaticRoute).toBeUndefined();
+  });
+
+  it("converts legacy locked layouts to automatic routes only after a confirmed reroute", async () => {
+    const old = fixture();
+    const route=[{x:310,y:159},{x:350,y:159},{x:350,y:50},{x:400,y:50},{x:400,y:159}];
+    app.openGraphDocument({...old,edges:old.edges.map(edge=>({...edge,manualRoute:route}))},"legacy-layout.depdoodle",false);
+    const original=app.createGraphDocument();
+    vi.mocked(window.confirm).mockReturnValue(false);click("reroute-graph");await Promise.resolve();
+    expect(app.createGraphDocument()).toEqual(original);
+    vi.mocked(window.confirm).mockReturnValue(true);click("reroute-graph");
+    await vi.waitFor(()=>expect(app.createGraphDocument().edges[0].automaticRoute).toBeDefined());
+    expect(app.createGraphDocument().nodes).toEqual(original.nodes);
+    expect(app.createGraphDocument().edges.every(edge=>!edge.manualRoute)).toBe(true);
+  });
+});
+
+describe("native selection suppression on the canvas", () => {
+  const canvas = () => document.getElementById("canvas-scroll")!;
+  const nodeElement = () => document.querySelector<HTMLElement>('.node[data-node-id="A"]')!;
+  const pointer = (type: string, x=10, y=110, shiftKey=false) => new MouseEvent(type,{bubbles:true,cancelable:true,button:0,clientX:x,clientY:y,shiftKey});
+  const selectText = (element: Element) => {
+    const range=document.createRange();range.selectNodeContents(element);
+    const selection=window.getSelection()!;selection.removeAllRanges();selection.addRange(range);
+    return selection;
+  };
+  afterEach(()=>window.getSelection()?.removeAllRanges());
+
+  it("prevents the native default before redrawing or dragging a node", () => {
+    const event=pointer("pointerdown");nodeElement().dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(nodeElement().classList.contains("selected")).toBe(true);
+    window.dispatchEvent(pointer("pointermove",90,190));
+    window.dispatchEvent(pointer("pointerup",90,190));
+    expect(app.createGraphDocument().nodes[0].x).toBeGreaterThan(0);
+    expect(nodeElement().classList.contains("selected")).toBe(true);
+    expect(canvas().querySelector(".selection-box")).toBeNull();
+  });
+
+  it.each(["selectstart","dragstart"])("blocks native %s on the drawing surface but not in the inspector", type => {
+    const before=app.createProjectDocument();
+    const native=new Event(type,{bubbles:true,cancelable:true});nodeElement().dispatchEvent(native);
+    expect(native.defaultPrevented).toBe(true);
+    const inspector=new Event(type,{bubbles:true,cancelable:true});document.getElementById("tab-description")!.dispatchEvent(inspector);
+    expect(inspector.defaultPrevented).toBe(false);
+    expect(app.createProjectDocument()).toEqual(before);
+  });
+
+  it("clears an existing browser selection over the canvas when starting a graph gesture", () => {
+    const selection=selectText(document.getElementById("graph-space")!);
+    expect(selection.rangeCount).toBe(1);
+    nodeElement().dispatchEvent(pointer("pointerdown"));
+    expect(selection.rangeCount).toBe(0);
+    window.dispatchEvent(pointer("pointerup"));
+  });
+
+  it("leaves selections outside the canvas alone", () => {
+    const selection=selectText(document.getElementById("inspector-heading")!);
+    const selected=selection.toString();
+    canvas().dispatchEvent(new MouseEvent("pointerdown",{bubbles:true,button:1}));
+    expect(selection.toString()).toBe(selected);
+  });
+
+  it("retains modifier selection while suppressing the browser selection", () => {
+    nodeElement().dispatchEvent(pointer("pointerdown"));window.dispatchEvent(pointer("pointerup"));
+    const event=pointer("pointerdown",310,110,true);
+    document.querySelector('.node[data-node-id="B"]')!.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.querySelectorAll('.node.selected')).toHaveLength(2);
+  });
+
+  it("keeps drag-to-select on empty canvas working", () => {
+    document.getElementById("graph-space")!.dispatchEvent(pointer("pointerdown",0,0));
+    window.dispatchEvent(pointer("pointermove",700,300));
+    expect(canvas().querySelector(".selection-box")).not.toBeNull();
+    window.dispatchEvent(pointer("pointerup",700,300));
+    expect(document.querySelectorAll('.node.selected')).toHaveLength(2);
+    expect(canvas().querySelector(".selection-box")).toBeNull();
+  });
+});
+
+describe("project safety and analysis regressions", () => {
+  const button = (selector: string) => document.querySelector<HTMLButtonElement>(selector)!;
+  const shortcut = (key: string, target: EventTarget = document) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, key, bubbles: true, cancelable: true }));
+
+  it("does not replace new work or clear its draft when a recent file finishes opening late", async () => {
+    native.enabled = true;
+    native.save.mockResolvedValue("/tmp/recent.depdoodle");
+    native.write.mockResolvedValue(undefined);
+    await app.saveGraph();
+    click("back-to-welcome");
+    await Promise.resolve();
+    let finish!: (value: string) => void;
+    native.read.mockReturnValue(new Promise<string>(resolve => { finish = resolve; }));
+    button(".recent-open").click();
+    await Promise.resolve();
+    expect(native.read).toHaveBeenCalledOnce();
+    click("new-graph");
+    await Promise.resolve();
+    edit("chart-title", "My new project");
+    await vi.waitFor(() => expect(localStorage.getItem("depdoodle.recovery")).toBeTruthy());
+    finish(JSON.stringify(graph()));
+    await Promise.resolve();
+    expect(app.createProjectDocument().title).toBe("My new project");
+    expect(JSON.parse(localStorage.getItem("depdoodle.recovery")!).document.title).toBe("My new project");
+  });
+
+  it("saves a remote reference label while its input still has focus and undoes the entire edit", async () => {
+    app.openGraphDocument(chapterProject(true), "test.depdoodle", false, "/tmp/test.depdoodle");
+    app.switchGraphTab("chapter-2");
+    chooseNode("A");
+    native.enabled = true;
+    native.write.mockResolvedValue(undefined);
+    const input = document.querySelector<HTMLInputElement>("[data-reference-label]")!;
+    input.focus();
+    for (const value of ["A", "A note"]) {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    shortcut("s", input);
+    await vi.waitFor(() => expect(native.write).toHaveBeenCalledOnce());
+    expect(JSON.parse(native.write.mock.calls[0][1]).tabs[0].references[0].label).toBe("A note");
+    click("undo-graph");
+    expect(app.createProjectDocument().tabs[0].references[0].label).toBe("The brass key");
+  });
+
+  it("reroutes only visible connectors and keeps hidden label positions", async () => {
+    const manualRoute = [{ x: 810, y: 159 }, { x: 850, y: 159 }, { x: 850, y: 190 }, { x: 900, y: 190 }];
+    const hidden = { ...graph().edges[0], id: "cd", from: "C", to: "D", manualRoute, manualLabelPosition: 0.2 };
+    app.openGraphDocument({ ...graph(), nodes: [...graph().nodes, node("C", 600), node("D", 900)],
+      edges: [...graph().edges, hidden] }, "test", false);
+    await app.ensureAutomaticRouting();
+    chooseNode("A");
+    click("focus-downstream");
+    vi.mocked(window.confirm).mockReturnValue(true);
+    click("reroute-graph");
+    await vi.waitFor(() => expect(app.createGraphDocument().edges[0].automaticRoute).toBeDefined());
+    click("clear-focus");
+    expect(app.createGraphDocument().edges[1]).toEqual(hidden);
+  });
+
+  it("never reuses deleted IDs retained by narrative references", () => {
+    const project = chapterProject();
+    const [first, second] = project.tabs;
+    app.openGraphDocument({ ...project, tabs: [{ ...first, edges: [],
+      nodes: [{ ...node("n-custom-1"), narrativeReferences: ["n-custom-2"] }, node("n-custom-2", 400)] }, second] }, "test", false);
+    chooseNode("n-custom-2");
+    click("delete-selection");
+    app.switchGraphTab(second.id);
+    app.switchGraphTab(first.id);
+    click("tool-node");
+    document.getElementById("graph-space")!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 600, clientY: 300 }));
+    expect(app.createGraphDocument().nodes[1].id).not.toBe("n-custom-2");
+    expect(document.getElementById("warnings")!.textContent).toContain("missing narrative reference");
+  });
+
+  it("keeps a reversed chain in dependency order when an unrelated cycle is present", () => {
+    app.openGraphDocument({ ...graph(true), nodes: [...graph().nodes, node("C", 900), node("D", 600)],
+      edges: [...graph(true).edges, { ...graph().edges[0], id: "cd", from: "C", to: "D" }] }, "test", false);
+    expect(app.analyzeGraph().topology.layerByNode).toEqual(new Map([["C", 0], ["D", 1]]));
+    expect(button('[data-diagnostic="unreachable"]').textContent).toContain("2");
+    click("view-pacing");
+    expect(document.querySelector(".pacing-header-row")!.textContent).toContain("Unreachable");
+  });
+
+  it("leaves undo, redo and clipboard shortcuts inside the search box to the text editor", () => {
+    chooseNode("A");
+    edit("node-title", "Edited");
+    document.getElementById("node-title")!.dispatchEvent(new Event("change"));
+    const search = document.getElementById("node-search")!;
+    search.focus();
+    for (const key of ["z", "y", "c", "v", "d"]) expect(shortcut(key, search)).toBe(true);
+    expect(app.createGraphDocument().nodes[0].title).toBe("Edited");
+    expect(button("#undo-graph").disabled).toBe(false);
+  });
+
+  it("keeps explicit version 2 groups intact, while migrating legacy groups", () => {
+    const groups = [{ id: "g1", name: "Beginning / Ending", color: "#222222", nodeIds: ["A", "B"], hidden: false }];
+    const project = chapterProject();
+    const current = { ...project, tabs: [{ ...project.tabs[0], groups }] };
+    expect(app.normalizeProjectDocument(current).tabs[0].groups).toEqual(groups);
+    expect(app.normalizeProjectDocument({ ...graph(), groups }).tabs[0].groups.map(group => group.name)).toEqual(["Beginning", "Ending"]);
+  });
+
+  it("leaves unrelated nodes and connectors intact when typing a memo", () => {
+    chooseNode("A");
+    const box = document.querySelector('.node[data-node-id="B"]');
+    const edge = document.querySelector(".edge-group");
+    edit("node-note", "First");
+    edit("node-note", "Second");
+    expect(document.querySelector('.node[data-node-id="A"] p')?.textContent).toBe("Second");
+    expect(document.querySelector('.node[data-node-id="B"]')).toBe(box);
+    expect(document.querySelector(".edge-group")).toBe(edge);
+  });
+
+  it("cancels Save As without touching the old file, then remembers the new destination", async () => {
+    native.enabled = true;
+    app.openGraphDocument(graph(), "old.depdoodle", false, "/tmp/old.depdoodle");
+    native.save.mockResolvedValueOnce(null).mockResolvedValueOnce("/tmp/copy.depdoodle");
+    native.write.mockResolvedValue(undefined);
+    edit("chart-title", "Copy");
+    expect(await app.saveGraph(true)).toBe(false);
+    expect(native.write).not.toHaveBeenCalled();
+    click("save-options");
+    click("save-as");
+    await vi.waitFor(() => expect(native.write).toHaveBeenCalledOnce());
+    expect(await app.saveGraph()).toBe(true);
+    expect(native.write.mock.calls.map(call => call[0])).toEqual(["/tmp/copy.depdoodle", "/tmp/copy.depdoodle"]);
+  });
+
+  it("finds remote puzzles and tokens, selecting the matching element in its own tab", () => {
+    const project = chapterProject();
+    project.tabs[1].edges[0].label = "Star chart";
+    app.openGraphDocument(project, "test", false);
+    edit("node-search", "comet");
+    button('[data-search-node="X"]').click();
+    expect(document.querySelector(".node.selected")?.textContent).toContain("comet");
+    app.switchGraphTab("chapter-1");
+    edit("node-search", "Star chart");
+    button('[data-search-edge="ax"]').click();
+    expect(document.querySelector<HTMLInputElement>("#edge-label")!.value).toBe("Star chart");
+  });
+
+  it("pastes a connected selection between tabs, remaps narrative references and supports undo", () => {
+    const project = chapterProject();
+    app.openGraphDocument({ ...project, tabs: [{ ...project.tabs[0], nodes: [node("A"),
+      { ...node("B", 400), narrativeReferences: ["A"] }] }, project.tabs[1]] }, "test", false);
+    chooseNode("A");
+    button('.node[data-node-id="B"]').dispatchEvent(new MouseEvent("pointerdown", { shiftKey: true, bubbles: true }));
+    shortcut("c");
+    app.switchGraphTab("chapter-2");
+    shortcut("v");
+    const pasted = app.createGraphDocument();
+    const [a, b] = pasted.nodes.slice(2);
+    expect(a.id).not.toBe("A");
+    expect(b.narrativeReferences).toEqual([a.id]);
+    expect(pasted.edges[1]).toMatchObject({ from: a.id, to: b.id });
+    click("undo-graph");
+    expect(app.createGraphDocument().nodes).toHaveLength(2);
+    click("redo-graph");
+    click("duplicate-selection");
+    expect(app.createGraphDocument().nodes).toHaveLength(6);
+  });
+
+  it("shows a structural preview and narrative example without modifying the project", () => {
+    app.openGraphDocument({ ...graph(), nodes: [...graph().nodes, { ...node("C", 600), narrativeReferences: ["B"] }] }, "test", false);
+    const before = app.createProjectDocument();
+    chooseNode("A");
+    click("what-if");
+    expect(document.querySelector(".impact-blocked")?.textContent).toContain("B");
+    click("end-impact");
+    expect(document.querySelector(".impact-blocked")).toBeNull();
+    button("[data-example]").click();
+    expect(document.querySelector("dialog ol")?.textContent).toBe("C");
+    document.querySelector("dialog")!.close();
+    expect(app.createProjectDocument()).toEqual(before);
+  });
+
+  it("persists consumption, explains a spent resource, then restores it on undo", () => {
+    const key = { ...graph().edges[0], label: "Key" };
+    app.openGraphDocument({ ...graph(), nodes: [...graph().nodes, node("C", 600)],
+      edges: [key, { ...key, id: "ac", to: "C" }] }, "test", false);
+    button('[data-study="tokens"]').click();
+    button('[data-visit="edge"][data-id="ab"]').click();
+    click("consume-token");
+    app.openGraphDocument(app.createProjectDocument(), "test", false);
+    expect(document.querySelector("#warnings")?.textContent).toContain("Possible dead end");
+    click("simulate-toggle");
+    button('[data-solve="A"]').click();
+    button('[data-solve="B"]').click();
+    chooseNode("C");
+    expect(document.querySelector(".lock-tree")?.textContent).toContain("spent on B");
+    expect(document.querySelector('[data-solve="C"]')).toBeNull();
+    button('[data-toggle-solved="B"]').click();
+    expect(document.querySelector('[data-solve="C"]')).not.toBeNull();
   });
 });

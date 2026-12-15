@@ -85,7 +85,8 @@ jobs:
         with:
           tagName: "v__VERSION__"
           releaseName: "DepDoodle v__VERSION__"
-          releaseBody: "See the assets below to download DepDoodle for Windows, macOS, and Linux. macOS builds are ad-hoc signed; if Gatekeeper blocks first launch, allow DepDoodle from System Settings > Privacy & Security."
-          releaseDraft: false
+          # Verify and replace ad-hoc macOS bundles with Developer ID builds before publishing.
+          releaseBody: "Draft pending macOS signing and release verification."
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
